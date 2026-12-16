@@ -73,6 +73,8 @@ function parseLine(line) {
     return { type: 'data', ms, vel, dist, state, reps, tof, kg };
   }
   if (p[0] === 'REP' && p.length === 10) return { type: 'rep', cols: p.slice(1) };
+  // 횟수로 인정하지 않은 시도: 표에는 같은 열로 넣고 판정 칸에 이유를 적는다
+  if (p[0] === 'REJ' && p.length === 7) return { type: 'rep', rejected: true, cols: ['-', p[1], p[2], p[3], '-', p[4], '-', p[5], '미인정: ' + p[6]] };
   if (p[0] === 'WTBEGIN') return { type: 'wtbegin' };
   if (p[0] === 'WT' && p.length === 6) return { type: 'wt', cols: p.slice(1).map(Number) };
   if (p[0] === 'WTEND' && p.length === 3) return { type: 'wtend', tol: Number(p[1]), min: Number(p[2]) };
@@ -122,6 +124,7 @@ function show(msg) {
   if (msg.type === 'rep') {
     reps.push(msg.cols);
     const tr = $('rows').insertRow(0);
+    if (msg.rejected) tr.style.opacity = 0.6;
     msg.cols.forEach((v, i) => tr.insertCell().textContent = i === 1 && v < 0 ? '--' : v);
     return;
   }
