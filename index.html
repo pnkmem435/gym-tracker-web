@@ -222,13 +222,16 @@ $('connectBle').onclick = async () => {
   try {
     dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [NUS] }, { namePrefix: 'GymTracker' }], optionalServices: [NUS] });
     const closed = new Promise(res => dev.addEventListener('gattserverdisconnected', res));
-    const server = await dev.gatt.connect();
-    let svc = null;
-    for (let i = 0; i < 3 && !svc; i++) {  // 안드로이드는 연결 직후 서비스 목록이 비어 있을 수 있어 다시 찾는다
-      await new Promise(r => setTimeout(r, 700));
-      svc = (await server.getPrimaryServices()).find(s => s.uuid === NUS) || null;
-      if (!svc && i === 2) throw new Error('기기에서 본 서비스: ' + ((await server.getPrimaryServices()).map(s => s.uuid.slice(0, 8)).join(', ') || '없음'));
+    let server = await dev.gatt.connect(), svc = null, lastErr = null;
+    for (let i = 0; i < 4 && !svc; i++) {  // 안드로이드는 연결 직후 서비스 목록이 비어 있을 수 있어 다시 찾고, 2번째 실패 뒤엔 재연결한다
+      await new Promise(r => setTimeout(r, 1000));
+      try { svc = await server.getPrimaryService(NUS); }
+      catch (e) {
+        lastErr = e;
+        if (i === 1) { dev.gatt.disconnect(); await new Promise(r => setTimeout(r, 800)); server = await dev.gatt.connect(); }
+      }
     }
+    if (!svc) throw lastErr;
     const rx = await svc.getCharacteristic(NUS_RX), tx = await svc.getCharacteristic(NUS_TX);
     const decoder = new TextDecoder();
     let buf = '';
