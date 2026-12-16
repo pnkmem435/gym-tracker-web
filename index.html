@@ -222,7 +222,13 @@ $('connectBle').onclick = async () => {
   try {
     dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [NUS] }, { namePrefix: 'GymTracker' }], optionalServices: [NUS] });
     const closed = new Promise(res => dev.addEventListener('gattserverdisconnected', res));
-    const svc = await (await dev.gatt.connect()).getPrimaryService(NUS);
+    const server = await dev.gatt.connect();
+    let svc = null;
+    for (let i = 0; i < 3 && !svc; i++) {  // 안드로이드는 연결 직후 서비스 목록이 비어 있을 수 있어 다시 찾는다
+      await new Promise(r => setTimeout(r, 700));
+      svc = (await server.getPrimaryServices()).find(s => s.uuid === NUS) || null;
+      if (!svc && i === 2) throw new Error('기기에서 본 서비스: ' + ((await server.getPrimaryServices()).map(s => s.uuid.slice(0, 8)).join(', ') || '없음'));
+    }
     const rx = await svc.getCharacteristic(NUS_RX), tx = await svc.getCharacteristic(NUS_TX);
     const decoder = new TextDecoder();
     let buf = '';
