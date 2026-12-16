@@ -220,7 +220,7 @@ $('connectBle').onclick = async () => {
   writes = Promise.resolve();
   let dev = null, error = null;
   try {
-    dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [NUS] }, { namePrefix: 'GymTracker' }], optionalServices: [NUS] });
+    dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [NUS] }, { namePrefix: 'GymTracker' }], optionalServices: [NUS, 'generic_access', 'generic_attribute', 'device_information', '00001530-1212-efde-1523-785feabcd123'] });
     const watch = () => new Promise(res => dev.addEventListener('gattserverdisconnected', res, { once: true }));
     let closed = watch();
     let server = await dev.gatt.connect(), svc = null, lastErr = null;
@@ -232,7 +232,11 @@ $('connectBle').onclick = async () => {
         if (i === 1) { dev.gatt.disconnect(); await new Promise(r => setTimeout(r, 800)); server = await dev.gatt.connect(); closed = watch(); }
       }
     }
-    if (!svc) throw lastErr;
+    if (!svc) {
+      let seen = '없음';
+      try { seen = (await server.getPrimaryServices()).map(x => x.uuid.slice(0, 8)).join(', ') || '없음'; } catch (e) {}
+      throw new Error(lastErr.message + ' [' + (dev.name || '이름 없음') + ' / 본 서비스: ' + seen + ']');
+    }
     const rx = await svc.getCharacteristic(NUS_RX), tx = await svc.getCharacteristic(NUS_TX);
     const decoder = new TextDecoder();
     let buf = '';
