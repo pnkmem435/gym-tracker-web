@@ -54,11 +54,12 @@
   <div>TOF<b id="tof">-</b></div>
 </div>
 <p>화면 기록 초기화는 회별 표·CSV 기록·그래프를 비웁니다. 보드 횟수는 리셋·영점 버튼으로 초기화하세요.</p>
+<p>상단→핀 설치 기준: ToF는 무게 판별용입니다. 핀 거리 변동은 ROM이 아닙니다. IMU 거리는 추정값이며 등속 이동·누적 오차가 있을 수 있습니다. 보드 기록 복구는 전원 유지 중 최근 64건까지입니다.</p>
 <p>수직 속도 (최근 20초, ±0.8 m/s)</p>
 <canvas id="chart" width="860" height="160"></canvas>
 <div class="table">
 <table>
-  <thead><tr><th>회</th><th>kg</th><th>IMU cm</th><th>TOF cm</th><th>범위%</th><th>상승 s</th><th>하강 s</th><th>흔들림</th><th>판정</th></tr></thead>
+  <thead><tr><th>회</th><th>kg</th><th>IMU 추정 cm</th><th>핀 거리 변동 cm</th><th>추정 범위%</th><th>상승 s</th><th>하강 s</th><th>흔들림</th><th>판정</th></tr></thead>
   <tbody id="rows"></tbody>
 </table>
 </div>
@@ -66,9 +67,15 @@
 // parser-begin
 function parseLine(line) {
   const p = line.trim().split(',');
+  if (p[0] === 'EVT' && p.length >= 5) {
+    const event = parseLine(p.slice(3).join(','));
+    if (!event || event.type !== 'rep' || !/^\d+$/.test(p[2])) return null;
+    return { ...event, eventId: p[1] + ':' + p[2] };
+  }
+  if (p[0] === 'SESSION') return { type: 'session', boot: p[1], latest: Number(p[2]), oldest: Number(p[3]) };
   if (p[0] === 'D' && p.length === 8) {
     const n = p.slice(1).map(Number);
-    if (n.some(Number.isNaN)) return null;
+    if (n.some(v => !Number.isFinite(v))) return null;
     const [ms, vel, dist, state, reps, tof, kg] = n;
     return { type: 'data', ms, vel, dist, state, reps, tof, kg };
   }
@@ -89,6 +96,23 @@ const STATES = ['대기', '상승', '정점', '하강'];
 const reps = [], vels = [];
 let writer = null, reader = null, port = null;
 let stopping = false, writes = Promise.resolve();
+let lastDataAt = 0, lastDeviceMs = null, rememberedDevice = null, recovering = 0, restoring = false;
+const seenEvents = new Set();
+function persist() {
+  if (restoring) return;
+  try { localStorage.setItem('gym-records-v2', JSON.stringify({ reps, ids: [...seenEvents] })); }
+  catch (e) { $('msg').textContent = '기록 저장 실패: CSV를 내보내세요 (' + e.message + ')'; }
+}
+function timeout(promise, ms, label) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label + ' 시간 초과')), ms); })]).finally(() => clearTimeout(timer));
+}
+async function waitForData() {
+  await timeout(new Promise(resolve => {
+    const check = () => { if (lastDataAt) resolve(); else if (!stopping) setTimeout(check, 100); };
+    check();
+  }), 6000, '실시간 데이터 수신');
+}
 
 let pending = [];
 
@@ -116,25 +140,36 @@ function showWeights({ tol, min }) {
 }
 
 function show(msg) {
+  if (msg.type === 'session') {
+    if (msg.oldest > 1 && !seenEvents.has(msg.boot + ':' + (msg.oldest - 1)))
+      $('warns').appendChild(document.createElement('li')).textContent = '보드에는 최근 64건만 남습니다. 이전 누락 기록은 복구할 수 없습니다.';
+    return;
+  }
   if (msg.type === 'wtbegin') { pending = []; return; }
   if (msg.type === 'wt') { pending.push(msg.cols); return; }
   if (msg.type === 'wtend') { showWeights(msg); return; }
   if (msg.type === 'msg') { $('msg').textContent = msg.text; return; }
   if (msg.type === 'warn') { $('warns').appendChild(document.createElement('li')).textContent = msg.text; return; }
   if (msg.type === 'rep') {
+    if (msg.eventId && seenEvents.has(msg.eventId)) return;
+    if (msg.eventId) seenEvents.add(msg.eventId);
     reps.push(msg.cols);
+    persist();
     const tr = $('rows').insertRow(0);
     if (msg.rejected) tr.style.opacity = 0.6;
     msg.cols.forEach((v, i) => tr.insertCell().textContent = i === 1 && v < 0 ? '--' : v);
     return;
   }
   $('reps').textContent = msg.reps;
+  lastDataAt = Date.now();
+  if (lastDeviceMs !== null && msg.ms < lastDeviceMs) vels.length = 0;
+  lastDeviceMs = msg.ms;
   $('state').textContent = STATES[msg.state] ?? '-';
   $('weight').textContent = msg.kg < 0 ? '--' : msg.kg + 'kg';
   $('dist').textContent = msg.dist.toFixed(1) + 'cm';
   $('tof').textContent = msg.tof < 0 ? '없음' : msg.tof + 'mm';
-  vels.push(msg.vel);
-  if (vels.length > 400) vels.shift();
+  vels.push({ ms: msg.ms, vel: msg.vel });
+  while (vels.length && msg.ms - vels[0].ms > 20000) vels.shift();
   const cv = $('chart'), g = cv.getContext('2d');
   g.clearRect(0, 0, cv.width, cv.height);
   g.strokeStyle = '#888';
@@ -142,19 +177,24 @@ function show(msg) {
   g.strokeStyle = '#0a84ff';
   g.lineWidth = 2;
   g.beginPath();
-  vels.forEach((v, i) => g.lineTo(i * cv.width / 399, cv.height / 2 - Math.max(-1, Math.min(1, v / 0.8)) * cv.height / 2));
+  vels.forEach((v, i) => {
+    const x = (v.ms - msg.ms + 20000) * cv.width / 20000;
+    const y = cv.height / 2 - Math.max(-1, Math.min(1, v.vel / 0.8)) * cv.height / 2;
+    if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+  });
   g.stroke();
 }
 
 async function send(text) {
   if (!writer || stopping) { $('msg').textContent = '먼저 USB 또는 블루투스를 연결하세요'; return; }
   const activeWriter = writer;
-  writes = writes.then(() => activeWriter.write(new TextEncoder().encode(text + '\n')));
-  try { await writes; } catch (e) { $('msg').textContent = '전송 실패: ' + e.message; }
+  writes = writes.catch(() => {}).then(() => timeout(activeWriter.write(new TextEncoder().encode(text + '\n')), 4000, '명령 전송'));
+  try { await writes; } catch (e) { $('msg').textContent = '전송 실패: ' + e.message; throw e; }
 }
 
 $('clear').onclick = () => {
   reps.length = 0;
+  persist(); // 이벤트 ID는 남겨 재연결 시 사용자가 지운 기록을 다시 넣지 않는다.
   vels.length = 0;
   $('rows').replaceChildren();
   const cv = $('chart');
@@ -185,6 +225,7 @@ $('connect').onclick = async () => {
     writer = port.writable.getWriter();
     await send('o');
     await send('p');
+    await send('h');
     reader = port.readable.getReader();
     $('disconnect').disabled = false;
     $('msg').textContent = '연결됨';
@@ -221,18 +262,24 @@ $('connectBle').onclick = async () => {
   $('connect').disabled = $('connectBle').disabled = true;
   stopping = false;
   writes = Promise.resolve();
-  let dev = null, error = null;
+  let dev = null, error = null, watchdog = null, tx = null, onValue = null, onClosed = null;
+  lastDataAt = 0;
   try {
-    dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [NUS] }, { namePrefix: 'GymTracker' }], optionalServices: [NUS, 'generic_access', 'generic_attribute', 'device_information', '00001530-1212-efde-1523-785feabcd123'] });
-    const watch = () => new Promise(res => dev.addEventListener('gattserverdisconnected', res, { once: true }));
+    dev = rememberedDevice || await navigator.bluetooth.requestDevice({ filters: [{ services: [NUS] }, { namePrefix: 'GymTracker' }], optionalServices: [NUS] });
+    rememberedDevice = dev;
+    const watch = () => new Promise(res => {
+      if (onClosed) dev.removeEventListener('gattserverdisconnected', onClosed);
+      onClosed = res;
+      dev.addEventListener('gattserverdisconnected', onClosed, { once: true });
+    });
     let closed = watch();
-    let server = await dev.gatt.connect(), svc = null, lastErr = null;
+    let server = await timeout(dev.gatt.connect(), 8000, 'BLE 연결'), svc = null, lastErr = null;
     for (let i = 0; i < 4 && !svc; i++) {  // 안드로이드는 연결 직후 서비스 목록이 비어 있을 수 있어 다시 찾고, 2번째 실패 뒤엔 재연결한다
       await new Promise(r => setTimeout(r, 1000));
-      try { svc = await server.getPrimaryService(NUS); }
+      try { svc = await timeout(server.getPrimaryService(NUS), 5000, '서비스 조회'); }
       catch (e) {
         lastErr = e;
-        if (i === 1) { dev.gatt.disconnect(); await new Promise(r => setTimeout(r, 800)); server = await dev.gatt.connect(); closed = watch(); }
+        if (i === 1) { dev.gatt.disconnect(); await new Promise(r => setTimeout(r, 800)); server = await timeout(dev.gatt.connect(), 8000, 'BLE 재연결'); closed = watch(); }
       }
     }
     if (!svc) {
@@ -240,25 +287,42 @@ $('connectBle').onclick = async () => {
       try { seen = (await server.getPrimaryServices()).map(x => x.uuid.slice(0, 8)).join(', ') || '없음'; } catch (e) {}
       throw new Error(lastErr.message + ' [' + (dev.name || '이름 없음') + ' / 본 서비스: ' + seen + ']');
     }
-    const rx = await svc.getCharacteristic(NUS_RX), tx = await svc.getCharacteristic(NUS_TX);
+    const rx = await timeout(svc.getCharacteristic(NUS_RX), 5000, '명령 채널 조회');
+    tx = await timeout(svc.getCharacteristic(NUS_TX), 5000, '알림 채널 조회');
     const decoder = new TextDecoder();
     let buf = '';
-    tx.addEventListener('characteristicvaluechanged', e => {
+    onValue = e => {
       const lines = (buf + decoder.decode(e.target.value, { stream: true })).split('\n');
       buf = lines.pop();
       lines.map(parseLine).filter(Boolean).forEach(show);
-    });
-    await tx.startNotifications();
+      if (buf.length > 4096) { buf = ''; $('msg').textContent = '수신 메시지 손상: 재동기화 중'; }
+    };
+    tx.addEventListener('characteristicvaluechanged', onValue);
+    await timeout(tx.startNotifications(), 5000, '알림 구독');
     writer = { write: v => rx.writeValueWithoutResponse(v) };
     reader = { cancel: async () => dev.gatt.disconnect() };
     await send('o');
     await send('p');
+    await send('h');
     $('disconnect').disabled = false;
-    $('msg').textContent = '블루투스 연결됨';
+    $('msg').textContent = '블루투스 연결됨 · 데이터 확인 중…';
+    await waitForData();
+    $('msg').textContent = '블루투스 연결됨 · 실시간 수신 중';
+    recovering = 0;
+    watchdog = setInterval(() => {
+      if (Date.now() - lastDataAt > 6000) {
+        error = new Error('6초 동안 운동 데이터가 없습니다. 다시 연결하세요');
+        dev.gatt.disconnect();
+      }
+    }, 1000);
     await closed;
   } catch (e) {
     if (!stopping) error = e;
   } finally {
+    const retry = !stopping && rememberedDevice && recovering < 2;
+    clearInterval(watchdog);
+    if (dev && onClosed) dev.removeEventListener('gattserverdisconnected', onClosed);
+    if (tx && onValue) tx.removeEventListener('characteristicvaluechanged', onValue);
     stopping = true;
     $('disconnect').disabled = true;
     await writes.catch(() => {});
@@ -266,6 +330,11 @@ $('connectBle').onclick = async () => {
     try { if (dev && dev.gatt.connected) dev.gatt.disconnect(); } catch (e) {}
     $('connect').disabled = $('connectBle').disabled = false;
     $('msg').textContent = error ? '블루투스 연결 실패 또는 끊김: ' + error.message : '블루투스 연결이 해제되었습니다';
+    if (retry) {
+      ++recovering;
+      $('msg').textContent += ' · 자동 재연결 ' + recovering + '/2';
+      setTimeout(() => { if (!writer && !$('connectBle').disabled) $('connectBle').onclick(); }, 1200);
+    }
   }
 };
 document.querySelectorAll('[data-cmd]').forEach(b => b.onclick = () => send(b.dataset.cmd));
@@ -273,12 +342,30 @@ $('save').onclick = () => { const kg = Number($('kg').value); if (kg > 0) { $('w
 $('wipe').onclick = () => { if (confirm('등록한 무게를 모두 삭제할까요?')) send('x'); };
 $('setTol').onclick = () => { const mm = Math.round(Number($('tol').value)); if (mm >= 1 && mm <= 100) send('a' + mm); };
 $('csv').onclick = () => {
-  const head = 'rep,kg,imu_cm,tof_cm,rom_pct,up_s,down_s,sway_dps,verdict';
+  const head = 'rep,kg,imu_estimate_cm,pin_distance_variation_cm,estimated_rom_pct,up_s,down_s,sway_dps,verdict';
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([[head, ...reps.map(r => r.join(','))].join('\n')], { type: 'text/csv' }));
   a.download = 'workout.csv';
   a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
+try {
+  const saved = JSON.parse(localStorage.getItem('gym-records-v2') || 'null');
+  if (saved && Array.isArray(saved.reps) && Array.isArray(saved.ids)) {
+    restoring = true;
+    saved.ids.filter(x => typeof x === 'string').forEach(x => seenEvents.add(x));
+    saved.reps.filter(r => Array.isArray(r) && r.length === 9).forEach(cols => show({ type: 'rep', cols }));
+    restoring = false;
+  }
+} catch (e) { restoring = false; $('msg').textContent = '저장 기록을 읽지 못했습니다: ' + e.message; }
+window.addEventListener('unhandledrejection', event => {
+  $('msg').textContent = '작업 실패: ' + (event.reason?.message || event.reason);
+  event.preventDefault();
+});
+window.addEventListener('pagehide', () => {
+  stopping = true;
+  if (rememberedDevice?.gatt.connected) rememberedDevice.gatt.disconnect();
+});
 </script>
 </body>
 </html>
