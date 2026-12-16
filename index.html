@@ -220,7 +220,7 @@ $('connectBle').onclick = async () => {
   writes = Promise.resolve();
   let dev = null, error = null;
   try {
-    dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [NUS] }] });
+    dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [NUS] }, { namePrefix: 'GymTracker' }], optionalServices: [NUS] });
     const closed = new Promise(res => dev.addEventListener('gattserverdisconnected', res));
     const svc = await (await dev.gatt.connect()).getPrimaryService(NUS);
     const rx = await svc.getCharacteristic(NUS_RX), tx = await svc.getCharacteristic(NUS_TX);
