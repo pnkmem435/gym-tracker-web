@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>운동 트래커</title>
+<title>stack-01 운동 트래커</title>
 <style>
   :root { color-scheme: light dark; }
   body { font-family: system-ui, sans-serif; max-width: 900px; margin: 0 auto; padding: 16px; }
@@ -20,7 +20,7 @@
 </style>
 </head>
 <body>
-<h1>운동 트래커</h1>
+<h1>stack-01 운동 트래커</h1>
 <p>
   <button id="connect">USB 연결</button>
   <button id="connectBle">블루투스 연결</button>
@@ -29,6 +29,7 @@
   <button data-cmd="r">리셋·영점</button>
   <button data-cmd="k">5회 캘리브레이션</button>
   <button data-cmd="t">자가 시험</button>
+  <button data-cmd="NET">Wi-Fi·MQTT 상태</button>
   <input id="kg" type="number" min="1" step="0.5" placeholder="kg" aria-label="무게 kg">
   <button id="save">무게 측정 (무게마다 5~10회)</button>
   <input id="tol" type="number" min="1" max="100" placeholder="±mm" aria-label="허용 오차 mm">
@@ -36,6 +37,13 @@
   <button id="csv">운동 기록 CSV</button>
 </p>
 <p id="msg" role="status">연결 안 됨 (Chrome 또는 Edge에서 여세요)</p>
+<fieldset>
+  <legend>stack-01 Wi-Fi 설정</legend>
+  <label>SSID <input id="wifiSsid" type="text" autocomplete="off" style="width:16em"></label>
+  <label>비밀번호 <input id="wifiPassword" type="password" autocomplete="new-password" style="width:16em"></label>
+  <button id="applyWifi">Wi-Fi 저장·연결</button>
+  <p>USB 또는 블루투스 연결 후 2.4GHz Wi-Fi 정보를 입력하세요. 비밀번호는 브라우저에 저장하지 않습니다. 현재 BLE 설정 전송은 암호화·페어링을 강제하지 않으므로 신뢰할 수 있는 장소에서 사용하세요.</p>
+</fieldset>
 <ul id="warns" role="alert"></ul>
 <h2>등록한 무게</h2>
 <p><button data-cmd="p">목록 새로고침</button> <button id="wipe">전체 삭제</button> <span id="tolInfo"></span></p>
@@ -265,7 +273,7 @@ $('connectBle').onclick = async () => {
   let dev = null, error = null, watchdog = null, tx = null, onValue = null, onClosed = null;
   lastDataAt = 0;
   try {
-    dev = rememberedDevice || await navigator.bluetooth.requestDevice({ filters: [{ services: [NUS] }, { namePrefix: 'GymTracker' }], optionalServices: [NUS] });
+    dev = rememberedDevice || await navigator.bluetooth.requestDevice({ filters: [{ services: [NUS] }, { namePrefix: 'GymTracker' }, { namePrefix: 'stack-01' }], optionalServices: [NUS] });
     rememberedDevice = dev;
     const watch = () => new Promise(res => {
       if (onClosed) dev.removeEventListener('gattserverdisconnected', onClosed);
@@ -299,7 +307,13 @@ $('connectBle').onclick = async () => {
     };
     tx.addEventListener('characteristicvaluechanged', onValue);
     await timeout(tx.startNotifications(), 5000, '알림 구독');
-    writer = { write: v => rx.writeValueWithoutResponse(v) };
+    writer = { write: async v => {
+      // 기본 ATT MTU 23에서도 동작하도록 UTF-8 바이트를 20개씩 순서대로 보낸다.
+      for (let offset = 0; offset < v.length; offset += 20) {
+        if (stopping || !dev.gatt.connected) throw new Error('블루투스 연결이 끊겼습니다');
+        await rx.writeValueWithoutResponse(v.slice(offset, offset + 20));
+      }
+    } };
     reader = { cancel: async () => dev.gatt.disconnect() };
     await send('o');
     await send('p');
@@ -338,6 +352,21 @@ $('connectBle').onclick = async () => {
   }
 };
 document.querySelectorAll('[data-cmd]').forEach(b => b.onclick = () => send(b.dataset.cmd));
+$('applyWifi').onclick = async () => {
+  if (!writer || stopping) { $('msg').textContent = '먼저 USB 또는 블루투스를 연결하세요'; return; }
+  const ssid = $('wifiSsid').value, password = $('wifiPassword').value;
+  const bytes = value => new TextEncoder().encode(value).length;
+  if (!bytes(ssid) || bytes(ssid) > 32 || bytes(password) > 63) {
+    $('msg').textContent = 'SSID는 1~32바이트, 비밀번호는 최대 63바이트입니다'; return;
+  }
+  $('applyWifi').disabled = true;
+  try {
+    await send('WIFI ' + JSON.stringify({ ssid, password }));
+    $('wifiPassword').value = '';
+    $('msg').textContent = '설정 전송 완료 · Wi-Fi·MQTT 상태 버튼으로 저장·연결 결과를 확인하세요';
+  } catch (e) { $('msg').textContent = 'Wi-Fi 설정 전송 실패: ' + e.message; }
+  finally { $('applyWifi').disabled = false; }
+};
 $('save').onclick = () => { const kg = Number($('kg').value); if (kg > 0) { $('warns').replaceChildren(); send('w' + kg); } };
 $('wipe').onclick = () => { if (confirm('등록한 무게를 모두 삭제할까요?')) send('x'); };
 $('setTol').onclick = () => { const mm = Math.round(Number($('tol').value)); if (mm >= 1 && mm <= 100) send('a' + mm); };
