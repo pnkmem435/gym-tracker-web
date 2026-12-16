@@ -211,7 +211,7 @@ $('connect').onclick = async () => {
   }
 };
 // 블루투스(Nordic UART). 휴대폰은 https 주소의 Android Chrome에서 동작한다. iPhone은 Bluefy 같은 Web Bluetooth 앱이 필요하다.
-const NUS = '6e400001-b5a3-f393-8933-ca3d41a0b8d6', NUS_RX = '6e400002-b5a3-f393-8933-ca3d41a0b8d6', NUS_TX = '6e400003-b5a3-f393-8933-ca3d41a0b8d6';
+const NUS = '6e400001-b5a3-f393-e0a9-e50e24dcca9e', NUS_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e', NUS_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
 $('connectBle').onclick = async () => {
   if (!navigator.bluetooth) { $('msg').textContent = '이 브라우저는 블루투스를 지원하지 않습니다 (Android Chrome, iPhone은 Bluefy 앱)'; return; }
   if (port || writer || $('connect').disabled) return;
