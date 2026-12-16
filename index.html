@@ -226,7 +226,7 @@ $('connect').onclick = async () => {
   writes = Promise.resolve();
   let opened = false, error = null;
   try {
-    port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x2886 }] });
+    port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x2886 }, { usbVendorId: 0x303A, usbProductId: 0x1001 }] });
     await port.open({ baudRate: 115200 });
     opened = true;
     await port.setSignals({ dataTerminalReady: true });
