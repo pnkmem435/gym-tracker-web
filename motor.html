@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>스텝모터 제어</title>
+<style>
+body{font-family:sans-serif;max-width:480px;margin:0 auto;padding:16px;background:#111;color:#eee}
+button{font-size:1.1rem;padding:14px;margin:4px 0;width:100%;border:0;border-radius:8px;background:#2d6cdf;color:#fff}
+button:disabled{background:#444;color:#888}
+.row{display:flex;gap:8px}.row button{flex:1}
+#stop{background:#d33;font-size:1.4rem;padding:22px}
+#msg{margin:8px 0;color:#9cf;min-height:1.4em}
+input[type=range]{width:100%}
+</style></head><body>
+<h2>스텝모터 제어</h2>
+<button id="conn">블루투스 연결</button>
+<div id="msg">연결 안 됨</div>
+<div class="row"><button id="f" disabled>정방향</button><button id="r" disabled>역방향</button></div>
+<p>속도: <b id="hz">200</b> Hz</p>
+<input id="spd" type="range" min="50" max="2000" step="50" value="200" disabled>
+<div class="row"><button id="go" disabled>시작</button></div>
+<button id="stop" disabled>정지</button>
+<p id="st"></p>
+<script>
+const NUS='6e400001-b5a3-f393-e0a9-e50e24dcca9e', RX='6e400002-b5a3-f393-e0a9-e50e24dcca9e', TX='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+const $=id=>document.getElementById(id), ctl=['f','r','spd','go','stop'];
+let rx=null, dev=null;
+const msg=t=>$('msg').textContent=t;
+const setOn=on=>ctl.forEach(i=>$(i).disabled=!on);
+const send=async c=>{ if(!rx) return; const d=new TextEncoder().encode(c+'\n'); try{ await rx.writeValueWithoutResponse(d); }catch(e){ msg('전송 실패: '+e.message); } };
+$('conn').onclick=async()=>{
+  if(dev&&dev.gatt.connected){ dev.gatt.disconnect(); return; }
+  try{
+    dev=await navigator.bluetooth.requestDevice({filters:[{services:[NUS]},{namePrefix:'StepMotor'}],optionalServices:[NUS]});
+    dev.addEventListener('gattserverdisconnected',()=>{rx=null;setOn(false);$('conn').textContent='블루투스 연결';msg('연결 끊김 (모터는 정지됩니다)');});
+    msg('연결 중...');
+    const s=await (await dev.gatt.connect()).getPrimaryService(NUS);
+    rx=await s.getCharacteristic(RX);
+    const tx=await s.getCharacteristic(TX);
+    tx.addEventListener('characteristicvaluechanged',e=>{
+      const p=new TextDecoder().decode(e.target.value).trim().split(',');
+      if(p[0]==='ST') $('st').textContent=`${p[1]==='1'?'동작':'정지'} / ${p[2]==='1'?'정방향':'역방향'} / 현재 ${p[3]} Hz / 누적 ${p[5]} 스텝`;
+    });
+    await tx.startNotifications();
+    setOn(true); $('conn').textContent='연결 끊기'; msg('연결됨: '+dev.name);
+  }catch(e){ msg('연결 실패: '+e.message); }
+};
+$('f').onclick=()=>send('DF'); $('r').onclick=()=>send('DR');
+$('go').onclick=()=>send('G1'); $('stop').onclick=()=>send('G0');
+$('spd').oninput=e=>$('hz').textContent=e.target.value;
+$('spd').onchange=e=>send('S'+e.target.value);
+</script></body></html>
