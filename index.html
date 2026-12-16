@@ -447,7 +447,7 @@ window.addEventListener('pagehide', () => {
   g('mConn').onclick = async () => {
     if (dev && dev.gatt.connected) { dev.gatt.disconnect(); return; }
     try {
-      dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'StepMotor' }], optionalServices: [SVC] });
+      dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }, { namePrefix: 'StepMotor' }], optionalServices: [SVC] });
       dev.addEventListener('gattserverdisconnected', () => {
         rx = null; setOn(false);
         g('mConn').textContent = '블루투스 연결 (StepMotor-01)';
