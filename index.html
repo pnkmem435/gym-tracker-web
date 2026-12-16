@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>운동 트래커</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; max-width: 900px; margin: 0 auto; padding: 16px; }
+  button { font: inherit; padding: 8px 12px; margin: 0 4px 4px 0; }
+  input { font: inherit; width: 6em; padding: 8px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin: 12px 0; }
+  .cards div { border: 1px solid #8886; border-radius: 8px; padding: 10px; }
+  .cards b { display: block; font-size: 2rem; }
+  canvas { width: 100%; height: 160px; border: 1px solid #8886; border-radius: 8px; }
+  .table { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid #8884; padding: 6px; text-align: right; white-space: nowrap; }
+  #msg { min-height: 1.5em; }
+</style>
+</head>
+<body>
+<h1>운동 트래커</h1>
+<p>
+  <button id="connect">USB 연결</button>
+  <button id="connectBle">블루투스 연결</button>
+  <button id="disconnect" disabled>연결 끊기</button>
+  <button id="clear">화면 기록 초기화</button>
+  <button data-cmd="r">리셋·영점</button>
+  <button data-cmd="k">5회 캘리브레이션</button>
+  <button data-cmd="t">자가 시험</button>
+  <input id="kg" type="number" min="1" step="0.5" placeholder="kg" aria-label="무게 kg">
+  <button id="save">무게 측정 (무게마다 5~10회)</button>
+  <input id="tol" type="number" min="1" max="100" placeholder="±mm" aria-label="허용 오차 mm">
+  <button id="setTol">허용 오차 적용</button>
+  <button id="csv">운동 기록 CSV</button>
+</p>
+<p id="msg" role="status">연결 안 됨 (Chrome 또는 Edge에서 여세요)</p>
+<ul id="warns" role="alert"></ul>
+<h2>등록한 무게</h2>
+<p><button data-cmd="p">목록 새로고침</button> <button id="wipe">전체 삭제</button> <span id="tolInfo"></span></p>
+<div class="table">
+<table>
+  <thead><tr><th>kg</th><th>측정</th><th>대표 mm</th><th>범위 mm</th><th>상태</th><th>관리</th></tr></thead>
+  <tbody id="weights"></tbody>
+</table>
+</div>
+<h2>운동 값</h2>
+<div class="cards">
+  <div>횟수<b id="reps">-</b></div>
+  <div>상태<b id="state">-</b></div>
+  <div>무게<b id="weight">-</b></div>
+  <div>상승 거리<b id="dist">-</b></div>
+  <div>TOF<b id="tof">-</b></div>
+</div>
+<p>화면 기록 초기화는 회별 표·CSV 기록·그래프를 비웁니다. 보드 횟수는 리셋·영점 버튼으로 초기화하세요.</p>
+<p>수직 속도 (최근 20초, ±0.8 m/s)</p>
+<canvas id="chart" width="860" height="160"></canvas>
+<div class="table">
+<table>
+  <thead><tr><th>회</th><th>kg</th><th>IMU cm</th><th>TOF cm</th><th>범위%</th><th>상승 s</th><th>하강 s</th><th>흔들림</th><th>판정</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+</div>
+<script>
+// parser-begin
+function parseLine(line) {
+  const p = line.trim().split(',');
+  if (p[0] === 'D' && p.length === 8) {
+    const n = p.slice(1).map(Number);
+    if (n.some(Number.isNaN)) return null;
+    const [ms, vel, dist, state, reps, tof, kg] = n;
+    return { type: 'data', ms, vel, dist, state, reps, tof, kg };
+  }
+  if (p[0] === 'REP' && p.length === 10) return { type: 'rep', cols: p.slice(1) };
+  if (p[0] === 'WTBEGIN') return { type: 'wtbegin' };
+  if (p[0] === 'WT' && p.length === 6) return { type: 'wt', cols: p.slice(1).map(Number) };
+  if (p[0] === 'WTEND' && p.length === 3) return { type: 'wtend', tol: Number(p[1]), min: Number(p[2]) };
+  if (p[0] === 'WARN') return { type: 'warn', text: p.slice(1).join(', ') };
+  if (p[0] === 'MSG' || p[0] === 'TEST') return { type: 'msg', text: p.slice(p[0] === 'MSG' ? 1 : 0).join(', ') };
+  return null;
+}
+// parser-end
+
+const $ = id => document.getElementById(id);
+const STATES = ['대기', '상승', '정점', '하강'];
+const reps = [], vels = [];
+let writer = null, reader = null, port = null;
+let stopping = false, writes = Promise.resolve();
+
+let pending = [];
+
+function showWeights({ tol, min }) {
+  $('tolInfo').textContent = '허용 오차 ±' + tol + 'mm';
+  $('weights').replaceChildren();
+  if (!pending.length) $('weights').insertRow().insertCell().textContent = '등록한 무게가 없습니다';
+  pending.sort((a, b) => a[0] - b[0]).forEach(([kg, count, mid, lo, hi]) => {
+    const tr = $('weights').insertRow();
+    [kg, count + '회', mid, lo + '~' + hi, count >= min ? '사용 중' : min - count + '회 더 필요']
+      .forEach(v => tr.insertCell().textContent = v);
+    const cell = tr.insertCell();
+    const add = (label, run) => {
+      const b = cell.appendChild(document.createElement('button'));
+      b.textContent = label;
+      b.onclick = run;
+    };
+    add('추가 측정', () => { $('warns').replaceChildren(); send('w' + kg); });
+    add('kg 수정', () => {
+      const next = Number(prompt(kg + 'kg의 새 값(kg)', kg));
+      if (next > 0 && next !== kg) send('n' + kg + ' ' + next);
+    });
+    add('삭제', () => { if (confirm(kg + 'kg 측정값을 삭제할까요?')) send('e' + kg); });
+  });
+}
+
+function show(msg) {
+  if (msg.type === 'wtbegin') { pending = []; return; }
+  if (msg.type === 'wt') { pending.push(msg.cols); return; }
+  if (msg.type === 'wtend') { showWeights(msg); return; }
+  if (msg.type === 'msg') { $('msg').textContent = msg.text; return; }
+  if (msg.type === 'warn') { $('warns').appendChild(document.createElement('li')).textContent = msg.text; return; }
+  if (msg.type === 'rep') {
+    reps.push(msg.cols);
+    const tr = $('rows').insertRow(0);
+    msg.cols.forEach((v, i) => tr.insertCell().textContent = i === 1 && v < 0 ? '--' : v);
+    return;
+  }
+  $('reps').textContent = msg.reps;
+  $('state').textContent = STATES[msg.state] ?? '-';
+  $('weight').textContent = msg.kg < 0 ? '--' : msg.kg + 'kg';
+  $('dist').textContent = msg.dist.toFixed(1) + 'cm';
+  $('tof').textContent = msg.tof < 0 ? '없음' : msg.tof + 'mm';
+  vels.push(msg.vel);
+  if (vels.length > 400) vels.shift();
+  const cv = $('chart'), g = cv.getContext('2d');
+  g.clearRect(0, 0, cv.width, cv.height);
+  g.strokeStyle = '#888';
+  g.strokeRect(0, cv.height / 2, cv.width, 0);
+  g.strokeStyle = '#0a84ff';
+  g.lineWidth = 2;
+  g.beginPath();
+  vels.forEach((v, i) => g.lineTo(i * cv.width / 399, cv.height / 2 - Math.max(-1, Math.min(1, v / 0.8)) * cv.height / 2));
+  g.stroke();
+}
+
+async function send(text) {
+  if (!writer || stopping) { $('msg').textContent = '먼저 USB 또는 블루투스를 연결하세요'; return; }
+  const activeWriter = writer;
+  writes = writes.then(() => activeWriter.write(new TextEncoder().encode(text + '\n')));
+  try { await writes; } catch (e) { $('msg').textContent = '전송 실패: ' + e.message; }
+}
+
+$('clear').onclick = () => {
+  reps.length = 0;
+  vels.length = 0;
+  $('rows').replaceChildren();
+  const cv = $('chart');
+  cv.getContext('2d').clearRect(0, 0, cv.width, cv.height);
+  $('msg').textContent = '화면 기록을 초기화했습니다';
+};
+
+$('disconnect').onclick = async () => {
+  stopping = true;
+  $('disconnect').disabled = true;
+  $('msg').textContent = '연결 해제 중…';
+  try { if (reader) await reader.cancel(); }
+  catch (e) { $('msg').textContent = '연결 해제 중 오류: ' + e.message; }
+};
+
+$('connect').onclick = async () => {
+  if (!navigator.serial) { $('msg').textContent = '이 브라우저는 USB 시리얼을 지원하지 않습니다 (Chrome/Edge 사용)'; return; }
+  if (port || $('connect').disabled) return;
+  $('connect').disabled = $('connectBle').disabled = true;
+  stopping = false;
+  writes = Promise.resolve();
+  let opened = false, error = null;
+  try {
+    port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x2886 }] });
+    await port.open({ baudRate: 115200 });
+    opened = true;
+    await port.setSignals({ dataTerminalReady: true });
+    writer = port.writable.getWriter();
+    await send('o');
+    await send('p');
+    reader = port.readable.getReader();
+    $('disconnect').disabled = false;
+    $('msg').textContent = '연결됨';
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (!stopping) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const lines = (buf + decoder.decode(value, { stream: true })).split('\n');
+      buf = lines.pop();
+      lines.map(parseLine).filter(Boolean).forEach(show);
+    }
+  } catch (e) {
+    if (!stopping) error = e;
+  } finally {
+    stopping = true;
+    $('disconnect').disabled = true;
+    if (reader) { reader.releaseLock(); reader = null; }
+    await writes.catch(() => {});
+    if (writer) { writer.releaseLock(); writer = null; }
+    if (opened) {
+      try { await port.close(); } catch (e) { error = error || e; }
+    }
+    port = null;
+    $('connect').disabled = $('connectBle').disabled = false;
+    $('msg').textContent = error ? '연결 실패 또는 끊김: ' + error.message : 'USB 연결이 해제되었습니다';
+  }
+};
+// 블루투스(Nordic UART). 휴대폰은 https 주소의 Android Chrome에서 동작한다. iPhone은 Bluefy 같은 Web Bluetooth 앱이 필요하다.
+const NUS = '6e400001-b5a3-f393-8933-ca3d41a0b8d6', NUS_RX = '6e400002-b5a3-f393-8933-ca3d41a0b8d6', NUS_TX = '6e400003-b5a3-f393-8933-ca3d41a0b8d6';
+$('connectBle').onclick = async () => {
+  if (!navigator.bluetooth) { $('msg').textContent = '이 브라우저는 블루투스를 지원하지 않습니다 (Android Chrome, iPhone은 Bluefy 앱)'; return; }
+  if (port || writer || $('connect').disabled) return;
+  $('connect').disabled = $('connectBle').disabled = true;
+  stopping = false;
+  writes = Promise.resolve();
+  let dev = null, error = null;
+  try {
+    dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [NUS] }] });
+    const closed = new Promise(res => dev.addEventListener('gattserverdisconnected', res));
+    const svc = await (await dev.gatt.connect()).getPrimaryService(NUS);
+    const rx = await svc.getCharacteristic(NUS_RX), tx = await svc.getCharacteristic(NUS_TX);
+    const decoder = new TextDecoder();
+    let buf = '';
+    tx.addEventListener('characteristicvaluechanged', e => {
+      const lines = (buf + decoder.decode(e.target.value, { stream: true })).split('\n');
+      buf = lines.pop();
+      lines.map(parseLine).filter(Boolean).forEach(show);
+    });
+    await tx.startNotifications();
+    writer = { write: v => rx.writeValueWithoutResponse(v) };
+    reader = { cancel: async () => dev.gatt.disconnect() };
+    await send('o');
+    await send('p');
+    $('disconnect').disabled = false;
+    $('msg').textContent = '블루투스 연결됨';
+    await closed;
+  } catch (e) {
+    if (!stopping) error = e;
+  } finally {
+    stopping = true;
+    $('disconnect').disabled = true;
+    await writes.catch(() => {});
+    writer = reader = null;
+    try { if (dev && dev.gatt.connected) dev.gatt.disconnect(); } catch (e) {}
+    $('connect').disabled = $('connectBle').disabled = false;
+    $('msg').textContent = error ? '블루투스 연결 실패 또는 끊김: ' + error.message : '블루투스 연결이 해제되었습니다';
+  }
+};
+document.querySelectorAll('[data-cmd]').forEach(b => b.onclick = () => send(b.dataset.cmd));
+$('save').onclick = () => { const kg = Number($('kg').value); if (kg > 0) { $('warns').replaceChildren(); send('w' + kg); } };
+$('wipe').onclick = () => { if (confirm('등록한 무게를 모두 삭제할까요?')) send('x'); };
+$('setTol').onclick = () => { const mm = Math.round(Number($('tol').value)); if (mm >= 1 && mm <= 100) send('a' + mm); };
+$('csv').onclick = () => {
+  const head = 'rep,kg,imu_cm,tof_cm,rom_pct,up_s,down_s,sway_dps,verdict';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([[head, ...reps.map(r => r.join(','))].join('\n')], { type: 'text/csv' }));
+  a.download = 'workout.csv';
+  a.click();
+};
+</script>
+</body>
+</html>
