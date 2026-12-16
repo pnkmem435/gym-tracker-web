@@ -8,6 +8,8 @@
   :root { color-scheme: light dark; }
   body { font-family: system-ui, sans-serif; max-width: 900px; margin: 0 auto; padding: 16px; }
   button { font: inherit; padding: 8px 12px; margin: 0 4px 4px 0; }
+  #tabs { position: sticky; top: 0; padding: 8px 0; background: Canvas; z-index: 1; }
+  #tabs button[aria-pressed="true"] { background: #2d6cdf; color: #fff; }
   input { font: inherit; width: 6em; padding: 8px; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin: 12px 0; }
   .cards div { border: 1px solid #8886; border-radius: 8px; padding: 10px; }
@@ -20,6 +22,11 @@
 </style>
 </head>
 <body>
+<nav id="tabs">
+  <button data-view="viewTracker" aria-pressed="true">운동 트래커</button>
+  <button data-view="viewMotor" aria-pressed="false">스텝모터 제어</button>
+</nav>
+<div id="viewTracker">
 <h1>stack-01 운동 트래커</h1>
 <p>
   <button id="connect">USB 연결</button>
@@ -70,6 +77,18 @@
   <thead><tr><th>회</th><th>kg</th><th>IMU 추정 cm</th><th>핀 거리 변동 cm</th><th>추정 범위%</th><th>상승 s</th><th>하강 s</th><th>흔들림</th><th>판정</th></tr></thead>
   <tbody id="rows"></tbody>
 </table>
+</div>
+</div>
+<div id="viewMotor" hidden>
+<h1>스텝모터 제어</h1>
+<p><button id="mConn">블루투스 연결 (StepMotor-01)</button></p>
+<p id="mMsg" role="status">연결 안 됨</p>
+<p><button id="mF" disabled>정방향</button><button id="mR" disabled>역방향</button></p>
+<p>속도: <b id="mHz">200</b> Hz</p>
+<input id="mSpd" type="range" min="50" max="2000" step="50" value="200" style="width:100%" disabled>
+<p><button id="mGo" disabled>시작</button><button id="mStop" disabled>정지</button></p>
+<p id="mSt"></p>
+<p>연결이 끊기면 모터는 정지합니다. 정지·방향 전환은 서서히 감속한 뒤 처리되므로 최대 속도에서는 약 2초 걸립니다. 비상 정지는 24V 전원 차단입니다.</p>
 </div>
 <script>
 // parser-begin
@@ -273,7 +292,7 @@ $('connectBle').onclick = async () => {
   let dev = null, error = null, watchdog = null, tx = null, onValue = null, onClosed = null;
   lastDataAt = 0;
   try {
-    dev = rememberedDevice || await navigator.bluetooth.requestDevice({ filters: [{ services: [NUS] }, { namePrefix: 'GymTracker' }, { namePrefix: 'stack-01' }], optionalServices: [NUS] });
+    dev = rememberedDevice || await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'GymTracker' }, { namePrefix: 'stack-01' }], optionalServices: [NUS] });
     rememberedDevice = dev;
     const watch = () => new Promise(res => {
       if (onClosed) dev.removeEventListener('gattserverdisconnected', onClosed);
@@ -402,6 +421,55 @@ window.addEventListener('pagehide', () => {
   stopping = true;
   if (rememberedDevice?.gatt.connected) rememberedDevice.gatt.disconnect();
 });
+</script>
+<script>
+// 상단 탭 전환 + 스텝모터 제어(별도 블루투스 장치). 위 스크립트와 이름이 겹치지 않게 함수 안에 둔다.
+(() => {
+  const g = id => document.getElementById(id);
+  document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => {
+    document.querySelectorAll('#tabs button').forEach(x => {
+      const on = x === b;
+      x.setAttribute('aria-pressed', on);
+      g(x.dataset.view).hidden = !on;
+    });
+  });
+
+  const SVC = '6e400001-b5a3-f393-e0a9-e50e24dcca9e', RXU = '6e400002-b5a3-f393-e0a9-e50e24dcca9e', TXU = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+  const ctl = ['mF', 'mR', 'mSpd', 'mGo', 'mStop'];
+  let rx = null, dev = null;
+  const say = t => g('mMsg').textContent = t;
+  const setOn = on => ctl.forEach(i => g(i).disabled = !on);
+  const send = async c => {
+    if (!rx) return;
+    try { await rx.writeValueWithoutResponse(new TextEncoder().encode(c + '\n')); }
+    catch (e) { say('전송 실패: ' + e.message); }
+  };
+  g('mConn').onclick = async () => {
+    if (dev && dev.gatt.connected) { dev.gatt.disconnect(); return; }
+    try {
+      dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'StepMotor' }], optionalServices: [SVC] });
+      dev.addEventListener('gattserverdisconnected', () => {
+        rx = null; setOn(false);
+        g('mConn').textContent = '블루투스 연결 (StepMotor-01)';
+        say('연결 끊김 (모터는 정지됩니다)');
+      });
+      say('연결 중...');
+      const s = await (await dev.gatt.connect()).getPrimaryService(SVC);
+      rx = await s.getCharacteristic(RXU);
+      const tx = await s.getCharacteristic(TXU);
+      tx.addEventListener('characteristicvaluechanged', e => {
+        const p = new TextDecoder().decode(e.target.value).trim().split(',');
+        if (p[0] === 'ST' && p.length >= 6) g('mSt').textContent = `${p[1] === '1' ? '동작' : '정지'} / ${p[2] === '1' ? '정방향' : '역방향'} / 현재 ${p[3]} Hz / 누적 ${p[5]} 스텝`;
+      });
+      await tx.startNotifications();
+      setOn(true); g('mConn').textContent = '연결 끊기'; say('연결됨: ' + dev.name);
+    } catch (e) { say('연결 실패: ' + e.message); }
+  };
+  g('mF').onclick = () => send('DF'); g('mR').onclick = () => send('DR');
+  g('mGo').onclick = () => send('G1'); g('mStop').onclick = () => send('G0');
+  g('mSpd').oninput = e => g('mHz').textContent = e.target.value;
+  g('mSpd').onchange = e => send('S' + e.target.value);
+})();
 </script>
 </body>
 </html>
