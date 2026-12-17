@@ -12,7 +12,7 @@ input{font-size:1.1rem;width:5em;padding:.6em;border-radius:.5em;border:0}
 <h2>로드셀 모니터</h2>
 <div id="g">-- g</div>
 <div id="raw">raw: --</div>
-<p><button id="conn">블루투스 연결</button><button id="usb">USB 연결</button><button id="tare" disabled>영점</button></p>
+<p><button id="conn">블루투스 연결</button><button id="usb">USB 연결</button><button id="usb2">USB 연결(WebUSB)</button><button id="tare" disabled>영점</button></p>
 <p><input id="w" type="number" placeholder="g" inputmode="decimal"><button id="cal" disabled>보정</button></p>
 <div id="msg">Android Chrome 또는 PC Chrome/Edge에서 사용하세요. iPhone은 Bluefy 앱이 필요합니다.</div>
 <script>
@@ -47,6 +47,23 @@ $('conn').onclick=async()=>{
     await tx.startNotifications();
     ready('블루투스 연결됨');
   }catch(e){$('msg').textContent='연결 실패: '+e.message}
+};
+$('usb2').onclick=async()=>{
+  if(!navigator.usb){$('msg').textContent='이 브라우저는 WebUSB를 지원하지 않습니다';return}
+  try{
+    const d=await navigator.usb.requestDevice({filters:[{vendorId:0x303a}]});
+    await d.open();if(!d.configuration)await d.selectConfiguration(1);
+    let data=null,ctrl=null;
+    for(const i of d.configuration.interfaces){const a=i.alternates[0];if(a.interfaceClass===10)data={n:i.interfaceNumber,a};if(a.interfaceClass===2)ctrl=i.interfaceNumber}
+    if(!data)throw new Error('CDC 데이터 인터페이스를 찾지 못했습니다');
+    await d.claimInterface(data.n);if(ctrl!==null)await d.claimInterface(ctrl);
+    const inEp=data.a.endpoints.find(e=>e.direction==='in'),outEp=data.a.endpoints.find(e=>e.direction==='out');
+    if(ctrl!==null)await d.controlTransferOut({requestType:'class',recipient:'interface',request:0x22,value:0x01,index:ctrl});
+    send=s=>d.transferOut(outEp.endpointNumber,new TextEncoder().encode(s+'\n'));
+    ready('WebUSB 연결됨');
+    const dec=new TextDecoder();let buf='';
+    for(;;){const r=await d.transferIn(inEp.endpointNumber,64);if(!r.data)continue;const ls=(buf+dec.decode(r.data)).split('\n');buf=ls.pop();ls.forEach(l=>show(l.trim()))}
+  }catch(e){$('msg').textContent='WebUSB 실패: '+e.message;$('tare').disabled=$('cal').disabled=true}
 };
 $('tare').onclick=()=>send('t');
 $('cal').onclick=()=>{const g=+$('w').value;if(g>0)send('c'+g);else $('msg').textContent='올려 둔 무게(g)를 입력하세요'};
