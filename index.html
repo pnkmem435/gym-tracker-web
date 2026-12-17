@@ -89,8 +89,9 @@
 <p><button id="mGo" disabled>시작</button><button id="mStop" disabled>정지</button></p>
 <p>모터 방향(아래) <input id="mForwardSec" type="number" min="0.5" max="60" step="0.1" value="3">초
  / 모터 반대 방향(위) <input id="mReverseSec" type="number" min="0.5" max="60" step="0.1" value="3">초
+ / 반복 <input id="mRepeatCount" type="number" min="1" max="1000" step="1" value="10">회
  <button id="mRepeat" disabled>자동 반복 시작</button></p>
-<p id="mCycleInfo">시간은 각 방향의 가속·감속을 포함합니다. 반복은 정지 버튼으로 종료합니다.</p>
+<p id="mCycleInfo">아래 이동과 위 이동을 합쳐 1회입니다. 시간은 가속·감속을 포함하며 설정 횟수 후 자동 정지합니다.</p>
 <p>아래·위 이동 시간이 다르면 이동 위치가 한쪽으로 누적될 수 있습니다. 끝단 감지 기능은 없습니다.</p>
 <p id="mSt"></p>
 <p>연결이 끊기면 모터는 정지합니다. 정지·방향 전환은 서서히 감속한 뒤 처리되므로 최대 속도에서는 약 10초 걸립니다. 비상 정지는 24V 전원 차단입니다.</p>
@@ -446,7 +447,11 @@ window.addEventListener('pagehide', () => {
   const setOn = on => ctl.forEach(i => g(i).disabled = !on);
   const send = async c => {
     if (!rx) return false;
-    try { await rx.writeValueWithoutResponse(new TextEncoder().encode(c + '\n')); return true; }
+    try {
+      const bytes = new TextEncoder().encode(c + '\n');
+      for (let i = 0; i < bytes.length; i += 20) await rx.writeValueWithoutResponse(bytes.slice(i, i + 20));
+      return true;
+    }
     catch (e) { say('전송 실패: ' + e.message); return false; }
   };
   g('mConn').onclick = async () => {
@@ -455,7 +460,7 @@ window.addEventListener('pagehide', () => {
       dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }, { namePrefix: 'StepMotor' }], optionalServices: [SVC] });
       dev.addEventListener('gattserverdisconnected', () => {
         rx = null; setOn(false);
-        g('mForwardSec').disabled = g('mReverseSec').disabled = false;
+        g('mForwardSec').disabled = g('mReverseSec').disabled = g('mRepeatCount').disabled = false;
         g('mConn').textContent = '블루투스 연결 (StepMotor-01)';
         say('연결 끊김 (모터는 정지됩니다)');
       });
@@ -469,9 +474,13 @@ window.addEventListener('pagehide', () => {
         if (p[0] === 'ST' && p.length >= 6) {
           const repeating = p[8] === '1';
           g('mSt').textContent = `${repeating ? '자동 반복' : p[1] === '1' ? '동작' : '정지'} / ${p[2] === '1' ? '모터 방향(아래)' : '모터 반대 방향(위)'} / 현재 ${p[3]} Hz / 누적 ${p[5]} 스텝`;
-          ['mF', 'mR', 'mSpd', 'mGo', 'mRepeat', 'mForwardSec', 'mReverseSec'].forEach(id => g(id).disabled = repeating);
+          ['mF', 'mR', 'mSpd', 'mGo', 'mRepeat', 'mForwardSec', 'mReverseSec', 'mRepeatCount'].forEach(id => g(id).disabled = repeating);
           g('mRepeat').disabled = repeating || p[1] === '1' || Number(p[3]) > 0;
           if (repeating && p.length >= 14) g('mSt').textContent += ` / 남은 ${Math.max(0, ((Number(p[2]) ? Number(p[9]) : Number(p[10])) - Number(p[11])) / 1000).toFixed(1)}초`;
+          if (p.length >= 17) {
+            g('mSt').textContent += ` / 반복 ${p[15]}/${p[14]}회`;
+            if (p[16] === '1' && p[1] === '0') g('mSt').textContent += ' · 반복 완료';
+          }
         }
       });
       await tx.startNotifications();
@@ -482,18 +491,20 @@ window.addEventListener('pagehide', () => {
   g('mGo').onclick = () => send('G1'); g('mStop').onclick = () => send('G0');
   const cycleInfo = () => {
     const hz = Number(g('mSpd').value), f = Math.round(Number(g('mForwardSec').value) * 10) / 10, r = Math.round(Number(g('mReverseSec').value) * 10) / 10;
-    g('mCycleInfo').textContent = `가속·감속 포함: 모터 방향(아래) 최고 ${Math.min(hz, 500 * f)}Hz / 모터 반대 방향(위) 최고 ${Math.min(hz, 500 * r)}Hz. 시간 내 도달 가능한 속도로 제한하며 정지 버튼으로 종료합니다.`;
+    g('mCycleInfo').textContent = `가속·감속 포함: 모터 방향(아래) 최고 ${Math.min(hz, 500 * f)}Hz / 모터 반대 방향(위) 최고 ${Math.min(hz, 500 * r)}Hz. 아래·위 이동을 합쳐 1회이며 설정 횟수 후 자동 정지합니다.`;
   };
   g('mForwardSec').oninput = g('mReverseSec').oninput = cycleInfo;
   g('mSpd').oninput = e => { g('mHz').textContent = e.target.value; cycleInfo(); };
   g('mSpd').onchange = e => send('S' + e.target.value);
   g('mRepeat').onclick = async () => {
     const hz = Number(g('mSpd').value), f = Math.round(Number(g('mForwardSec').value) * 10) / 10, r = Math.round(Number(g('mReverseSec').value) * 10) / 10;
-    if (!Number.isFinite(hz) || hz < 50 || hz > 10000 || !Number.isFinite(f) || !Number.isFinite(r) || f < 0.5 || f > 60 || r < 0.5 || r > 60) {
-      say('속도는 50~10000Hz, 각 방향 시간은 0.5~60초로 입력하세요'); return;
+    const count = Number(g('mRepeatCount').value);
+    if (!Number.isFinite(hz) || hz < 50 || hz > 10000 || !Number.isFinite(f) || !Number.isFinite(r) || f < 0.5 || f > 60 || r < 0.5 || r > 60 || !Number.isInteger(count) || count < 1 || count > 1000) {
+      say('속도 50~10000Hz, 시간 0.5~60초, 반복 횟수 1~1000의 정수를 입력하세요'); return;
     }
     g('mForwardSec').value = f; g('mReverseSec').value = r; cycleInfo();
-    if (await send(`C${hz},${f},${r}`)) await send('A1');
+    g('mRepeat').disabled = true;
+    if (!await send(`C${hz},${f},${r},${count}`) || !await send('A1')) g('mRepeat').disabled = false;
   };
 })();
 </script>
