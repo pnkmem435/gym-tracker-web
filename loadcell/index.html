@@ -56,9 +56,10 @@ $('usb2').onclick=async()=>{
     let data=null,ctrl=null;
     for(const i of d.configuration.interfaces){const a=i.alternates[0];if(a.interfaceClass===10)data={n:i.interfaceNumber,a};if(a.interfaceClass===2)ctrl=i.interfaceNumber}
     if(!data)throw new Error('CDC 데이터 인터페이스를 찾지 못했습니다');
-    await d.claimInterface(data.n);if(ctrl!==null)await d.claimInterface(ctrl);
+    try{await d.claimInterface(data.n)}catch(e){throw new Error('데이터 인터페이스('+data.n+') 점유 실패: 다른 앱이 쓰고 있을 수 있습니다. 시리얼 앱을 닫고 USB를 뽑았다 다시 꽂으세요')}
+    let dtr=false;if(ctrl!==null){try{await d.claimInterface(ctrl);dtr=true}catch(e){}}
     const inEp=data.a.endpoints.find(e=>e.direction==='in'),outEp=data.a.endpoints.find(e=>e.direction==='out');
-    if(ctrl!==null)await d.controlTransferOut({requestType:'class',recipient:'interface',request:0x22,value:0x01,index:ctrl});
+    if(dtr)await d.controlTransferOut({requestType:'class',recipient:'interface',request:0x22,value:0x01,index:ctrl});
     send=s=>d.transferOut(outEp.endpointNumber,new TextEncoder().encode(s+'\n'));
     ready('WebUSB 연결됨');
     const dec=new TextDecoder();let buf='';
