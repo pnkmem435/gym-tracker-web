@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>로드셀 모니터</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:1rem;text-align:center}
+#g{font-size:20vmin;font-weight:700;margin:.3em 0}
+#raw,#msg{color:#999}
+button{font-size:1.1rem;padding:.7em 1.2em;margin:.3em;border:0;border-radius:.5em;background:#2d6cdf;color:#fff}
+input{font-size:1.1rem;width:5em;padding:.6em;border-radius:.5em;border:0}
+</style></head><body>
+<h2>로드셀 모니터</h2>
+<div id="g">-- g</div>
+<div id="raw">raw: --</div>
+<p><button id="conn">연결</button><button id="tare" disabled>영점</button></p>
+<p><input id="w" type="number" placeholder="g" inputmode="decimal"><button id="cal" disabled>보정</button></p>
+<div id="msg">Android Chrome 또는 PC Chrome/Edge에서 사용하세요. iPhone은 Bluefy 앱이 필요합니다.</div>
+<script>
+const NUS='6e400001-b5a3-f393-e0a9-e50e24dcca9e',RX='6e400002-b5a3-f393-e0a9-e50e24dcca9e',TX='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+const $=id=>document.getElementById(id);let rx;
+const send=s=>rx.writeValueWithoutResponse(new TextEncoder().encode(s+'\n'));
+$('conn').onclick=async()=>{
+  if(!navigator.bluetooth){$('msg').textContent='이 브라우저는 블루투스를 지원하지 않습니다';return}
+  try{
+    const dev=await navigator.bluetooth.requestDevice({filters:[{namePrefix:'LoadCell'}],optionalServices:[NUS]});
+    dev.addEventListener('gattserverdisconnected',()=>{$('msg').textContent='연결이 끊겼습니다';$('tare').disabled=$('cal').disabled=true});
+    const svc=await (await dev.gatt.connect()).getPrimaryService(NUS);
+    rx=await svc.getCharacteristic(RX);
+    const tx=await svc.getCharacteristic(TX);
+    let buf='';
+    tx.addEventListener('characteristicvaluechanged',e=>{
+      const lines=(buf+new TextDecoder().decode(e.target.value)).split('\n');buf=lines.pop();
+      for(const l of lines){const[r,g]=l.split(',');if(g===undefined)continue;
+        $('raw').textContent='raw: '+r;$('g').textContent=(+g).toFixed(1)+' g'}
+    });
+    await tx.startNotifications();
+    $('tare').disabled=$('cal').disabled=false;$('msg').textContent='연결됨';
+  }catch(e){$('msg').textContent='연결 실패: '+e.message}
+};
+$('tare').onclick=()=>send('t');
+$('cal').onclick=()=>{const g=+$('w').value;if(g>0)send('c'+g);else $('msg').textContent='올려 둔 무게(g)를 입력하세요'};
+</script></body></html>
