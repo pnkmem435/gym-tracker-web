@@ -83,15 +83,15 @@
 <h1>스텝모터 제어</h1>
 <p><button id="mConn">블루투스 연결 (StepMotor-01)</button></p>
 <p id="mMsg" role="status">연결 안 됨</p>
-<p><button id="mF" disabled>정방향</button><button id="mR" disabled>역방향</button></p>
+<p><button id="mF" disabled>모터 방향(아래)</button><button id="mR" disabled>모터 반대 방향(위)</button></p>
 <p>속도: <b id="mHz">200</b> Hz</p>
 <input id="mSpd" type="range" min="50" max="10000" step="50" value="200" style="width:100%" disabled>
 <p><button id="mGo" disabled>시작</button><button id="mStop" disabled>정지</button></p>
-<p>정방향 <input id="mForwardSec" type="number" min="0.5" max="60" step="0.1" value="3">초
- / 역방향 <input id="mReverseSec" type="number" min="0.5" max="60" step="0.1" value="3">초
+<p>모터 방향(아래) <input id="mForwardSec" type="number" min="0.5" max="60" step="0.1" value="3">초
+ / 모터 반대 방향(위) <input id="mReverseSec" type="number" min="0.5" max="60" step="0.1" value="3">초
  <button id="mRepeat" disabled>자동 반복 시작</button></p>
 <p id="mCycleInfo">시간은 각 방향의 가속·감속을 포함합니다. 반복은 정지 버튼으로 종료합니다.</p>
-<p>정·역 시간이 다르면 이동 위치가 한쪽으로 누적될 수 있습니다. 끝단 감지 기능은 없습니다.</p>
+<p>아래·위 이동 시간이 다르면 이동 위치가 한쪽으로 누적될 수 있습니다. 끝단 감지 기능은 없습니다.</p>
 <p id="mSt"></p>
 <p>연결이 끊기면 모터는 정지합니다. 정지·방향 전환은 서서히 감속한 뒤 처리되므로 최대 속도에서는 약 10초 걸립니다. 비상 정지는 24V 전원 차단입니다.</p>
 </div>
@@ -468,7 +468,7 @@ window.addEventListener('pagehide', () => {
         if (p[0] === 'ERR') { say('명령 거부: ' + p[1] + ' · 정지 완료 후 설정을 확인하세요'); return; }
         if (p[0] === 'ST' && p.length >= 6) {
           const repeating = p[8] === '1';
-          g('mSt').textContent = `${repeating ? '자동 반복' : p[1] === '1' ? '동작' : '정지'} / ${p[2] === '1' ? '정방향' : '역방향'} / 현재 ${p[3]} Hz / 누적 ${p[5]} 스텝`;
+          g('mSt').textContent = `${repeating ? '자동 반복' : p[1] === '1' ? '동작' : '정지'} / ${p[2] === '1' ? '모터 방향(아래)' : '모터 반대 방향(위)'} / 현재 ${p[3]} Hz / 누적 ${p[5]} 스텝`;
           ['mF', 'mR', 'mSpd', 'mGo', 'mRepeat', 'mForwardSec', 'mReverseSec'].forEach(id => g(id).disabled = repeating);
           g('mRepeat').disabled = repeating || p[1] === '1' || Number(p[3]) > 0;
           if (repeating && p.length >= 14) g('mSt').textContent += ` / 남은 ${Math.max(0, ((Number(p[2]) ? Number(p[9]) : Number(p[10])) - Number(p[11])) / 1000).toFixed(1)}초`;
@@ -482,7 +482,7 @@ window.addEventListener('pagehide', () => {
   g('mGo').onclick = () => send('G1'); g('mStop').onclick = () => send('G0');
   const cycleInfo = () => {
     const hz = Number(g('mSpd').value), f = Math.round(Number(g('mForwardSec').value) * 10) / 10, r = Math.round(Number(g('mReverseSec').value) * 10) / 10;
-    g('mCycleInfo').textContent = `가속·감속 포함: 정방향 최고 ${Math.min(hz, 500 * f)}Hz / 역방향 최고 ${Math.min(hz, 500 * r)}Hz. 시간 내 도달 가능한 속도로 제한하며 정지 버튼으로 종료합니다.`;
+    g('mCycleInfo').textContent = `가속·감속 포함: 모터 방향(아래) 최고 ${Math.min(hz, 500 * f)}Hz / 모터 반대 방향(위) 최고 ${Math.min(hz, 500 * r)}Hz. 시간 내 도달 가능한 속도로 제한하며 정지 버튼으로 종료합니다.`;
   };
   g('mForwardSec').oninput = g('mReverseSec').oninput = cycleInfo;
   g('mSpd').oninput = e => { g('mHz').textContent = e.target.value; cycleInfo(); };
