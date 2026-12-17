@@ -12,29 +12,40 @@ input{font-size:1.1rem;width:5em;padding:.6em;border-radius:.5em;border:0}
 <h2>로드셀 모니터</h2>
 <div id="g">-- g</div>
 <div id="raw">raw: --</div>
-<p><button id="conn">연결</button><button id="tare" disabled>영점</button></p>
+<p><button id="conn">블루투스 연결</button><button id="usb">USB 연결</button><button id="tare" disabled>영점</button></p>
 <p><input id="w" type="number" placeholder="g" inputmode="decimal"><button id="cal" disabled>보정</button></p>
 <div id="msg">Android Chrome 또는 PC Chrome/Edge에서 사용하세요. iPhone은 Bluefy 앱이 필요합니다.</div>
 <script>
 const NUS='6e400001-b5a3-f393-e0a9-e50e24dcca9e',RX='6e400002-b5a3-f393-e0a9-e50e24dcca9e',TX='6e400003-b5a3-f393-e0a9-e50e24dcca9e';
-const $=id=>document.getElementById(id);let rx;
-const send=s=>rx.writeValueWithoutResponse(new TextEncoder().encode(s+'\n'));
+const $=id=>document.getElementById(id);let send=async()=>{};
+const show=l=>{const[r,g]=l.split(',');if(g===undefined||isNaN(+g))return;$('raw').textContent='raw: '+r;$('g').textContent=(+g).toFixed(1)+' g'};
+const ready=m=>{$('tare').disabled=$('cal').disabled=false;$('msg').textContent=m};
+$('usb').onclick=async()=>{
+  if(!navigator.serial){$('msg').textContent='이 브라우저는 USB 시리얼을 지원하지 않습니다 (PC/Android Chrome 최신 버전)';return}
+  try{
+    const port=await navigator.serial.requestPort();await port.open({baudRate:115200});
+    const w=port.writable.getWriter();send=s=>w.write(new TextEncoder().encode(s+'\n'));
+    ready('USB 연결됨');
+    const r=port.readable.pipeThrough(new TextDecoderStream()).getReader();let buf='';
+    for(;;){const{value,done}=await r.read();if(done)break;const ls=(buf+value).split('\n');buf=ls.pop();ls.forEach(l=>show(l.trim()))}
+    $('msg').textContent='USB 연결이 끊겼습니다';$('tare').disabled=$('cal').disabled=true;
+  }catch(e){$('msg').textContent='USB 연결 실패: '+e.message;$('tare').disabled=$('cal').disabled=true}
+};
 $('conn').onclick=async()=>{
   if(!navigator.bluetooth){$('msg').textContent='이 브라우저는 블루투스를 지원하지 않습니다';return}
   try{
     const dev=await navigator.bluetooth.requestDevice({filters:[{namePrefix:'LoadCell'}],optionalServices:[NUS]});
     dev.addEventListener('gattserverdisconnected',()=>{$('msg').textContent='연결이 끊겼습니다';$('tare').disabled=$('cal').disabled=true});
     const svc=await (await dev.gatt.connect()).getPrimaryService(NUS);
-    rx=await svc.getCharacteristic(RX);
+    const rx=await svc.getCharacteristic(RX);send=s=>rx.writeValueWithoutResponse(new TextEncoder().encode(s+'\n'));
     const tx=await svc.getCharacteristic(TX);
     let buf='';
     tx.addEventListener('characteristicvaluechanged',e=>{
       const lines=(buf+new TextDecoder().decode(e.target.value)).split('\n');buf=lines.pop();
-      for(const l of lines){const[r,g]=l.split(',');if(g===undefined)continue;
-        $('raw').textContent='raw: '+r;$('g').textContent=(+g).toFixed(1)+' g'}
+      lines.forEach(show);
     });
     await tx.startNotifications();
-    $('tare').disabled=$('cal').disabled=false;$('msg').textContent='연결됨';
+    ready('블루투스 연결됨');
   }catch(e){$('msg').textContent='연결 실패: '+e.message}
 };
 $('tare').onclick=()=>send('t');
