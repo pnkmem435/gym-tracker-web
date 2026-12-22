@@ -50,7 +50,7 @@
   <label>비밀번호 <input id="wifiPassword" type="password" autocomplete="new-password" style="width:16em"></label>
   <button id="applyWifi">Wi-Fi 저장·연결</button>
   <p><button id="checkOta">OTA 버전 확인</button> <button id="installOta">HTTPS 펌웨어 설치</button></p>
-  <p id="otaStatus" role="status">OTA 지원 펌웨어와 인터넷 Wi-Fi 연결이 필요합니다. 업데이트 중 운동 측정은 중단됩니다.</p>
+  <p id="otaStatus" role="status">OTA 지원 펌웨어와 인터넷 Wi-Fi 연결이 필요합니다. 업데이트 중 측정과 BLE 연결은 중단되며, 완료 후 다시 연결하세요.</p>
   <p>USB 또는 블루투스 연결 후 2.4GHz Wi-Fi 정보를 입력하세요. 비밀번호는 브라우저에 저장하지 않습니다. 현재 BLE 설정 전송은 암호화·페어링을 강제하지 않으므로 신뢰할 수 있는 장소에서 사용하세요.</p>
 </fieldset>
 <ul id="warns" role="alert"></ul>
@@ -417,7 +417,7 @@ $('checkOta').onclick = async () => {
 };
 $('installOta').onclick = async () => {
   if (!writer || stopping) { $('otaStatus').textContent = '먼저 USB 또는 블루투스를 연결하세요'; return; }
-  if (!confirm('최신 펌웨어를 설치합니다(같은 버전도 재설치). 측정을 멈추고 트래커를 고정한 뒤 전원을 유지하세요. 진행할까요?')) return;
+  if (!confirm('최신 펌웨어를 설치합니다(같은 버전도 재설치). 측정을 멈추고 트래커를 고정한 뒤 전원을 유지하세요. 메모리 확보를 위해 BLE가 끊기며 완료 후 다시 연결해야 합니다. 진행할까요?')) return;
   try {
     await send('OTA INSTALL');
     $('otaStatus').textContent = '업데이트 요청 전송 · 기기의 검증 결과를 기다리세요';
