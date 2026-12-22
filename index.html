@@ -483,9 +483,6 @@ $('connectBle').onclick = async () => {
     const rx = await timeout(svc.getCharacteristic(NUS_RX), 5000, '명령 채널 조회');
     bleStage('4/6 · 알림 채널 조회 (최대 5초)');
     tx = await timeout(svc.getCharacteristic(NUS_TX), 5000, '알림 채널 조회');
-    // Reset CCCD state left over from an earlier Android GATT connection.
-    bleStage('5/6 · 기존 알림 구독 초기화 (최대 5초)');
-    await timeout(tx.stopNotifications(), 5000, '기존 알림 구독 해제');
     onValue = bleReceiver();
     tx.addEventListener('characteristicvaluechanged', onValue);
     if (stopping) throw Error('연결 취소');
