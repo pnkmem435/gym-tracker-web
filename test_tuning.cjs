@@ -1,0 +1,57 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const nodes = new Map();
+const node = () => ({value:'', textContent:'', style:{}, disabled:false, hidden:false, setAttribute(){}, replaceChildren(){}, getContext(){return new Proxy({}, {get:()=>()=>{}})}});
+const ctx = vm.createContext({document:{getElementById(id){if(!nodes.has(id))nodes.set(id,node());return nodes.get(id)},querySelectorAll:()=>[],createElement:node},localStorage:{getItem:()=>null,setItem(){}},window:{addEventListener(){}},navigator:{},setTimeout,clearTimeout,setInterval,clearInterval,TextEncoder,TextDecoder,Blob,URL,console,confirm:()=>true});
+vm.runInContext(fs.readFileSync(__dirname+'/index.html','utf8').match(/<script>([\s\S]*?)<\/script>/)[1],ctx);
+const run = text => vm.runInContext(text,ctx);
+run(`
+let testCurrent={rest_std_g:.0045,rest_gyro_dps:3,rest_acc_mps2:.08,phase_vel:.04,phase_acc_mps2:.15,return_ratio:.15};
+let testPrevious=null, testRev=0, testBusy=false, testRequests=[];
+MqttWs=class {
+ constructor(url,id,receive,close){this.receive=receive;this.onClose=close}
+ async connect(){} subscribe(){} close(){}
+ publish(topic,text){
+   const q=JSON.parse(text);testRequests.push(q);let error=null;
+   if(q.op!=='tune_get'){
+     if(testBusy)error='busy';
+     else if(q.revision!==testRev)error='stale_revision';
+     else {const old=testCurrent;testCurrent=q.op==='tune_set'?q.values:testPrevious;testPrevious=old;testRev++}
+   }
+   this.receive(topic.replace('/train/cmd','/tune/state'),JSON.stringify({type:'tuning',request_id:q.request_id,ok:!error,error,revision:testRev,current:testCurrent,has_previous:!!testPrevious,previous:testPrevious}));
+ }
+};
+$('tuneTracker').value='tracker-000000000001';$('tunePin').value='1234';
+`);
+(async()=>{
+  await run(`tuneRequest('tune_set')`);
+  assert.match(nodes.get('tuneStatus').textContent,/먼저 조회/);
+  await run(`tuneRequest('tune_get')`);
+  assert.equal(run('tuneState.revision'),0);
+  run(`$('tune_rest_gyro_dps').value='4'`);
+  await run(`tuneRequest('tune_set')`);
+  assert.equal(run('tuneState.current.rest_gyro_dps'),4);
+  assert.equal(run('tuneState.previous.rest_gyro_dps'),3);
+  await run(`tuneRequest('tune_restore')`);
+  assert.equal(run('tuneState.current.rest_gyro_dps'),3);
+  assert.equal(run('tuneState.revision'),2);
+  run(`$('tune_rest_std_g').value='NaN'`);
+  const count=run('testRequests.length');
+  await run(`tuneRequest('tune_set')`);
+  assert.equal(run('testRequests.length'),count);
+  await run(`tuneRequest('tune_get')`);
+  run(`testBusy=true`);
+  await run(`tuneRequest('tune_set')`);
+  assert.match(nodes.get('tuneStatus').textContent,/busy/);
+  run(`testBusy=false;testRev++`);
+  await run(`tuneRequest('tune_set')`);
+  assert.match(nodes.get('tuneStatus').textContent,/stale_revision/);
+  run(`$('tuneTracker').value='tracker-000000000002'`);
+  await run(`tuneRequest('tune_set')`);
+  assert.match(nodes.get('tuneStatus').textContent,/먼저 조회/);
+  assert.equal(run(`validTuneValues({...testCurrent,return_ratio:0})`),false);
+  assert.equal(run(`validTuneValues({...testCurrent,extra:1})`),false);
+  assert.throws(()=>run(`acceptTuneState({type:'tuning',ok:true,revision:1,current:{},has_previous:false},'x')`));
+  console.log('PASS: tuning UI get/apply/restore, current/previous display, invalid values, busy, stale revision and device isolation');
+})().catch(e=>{console.error(e);process.exitCode=1});

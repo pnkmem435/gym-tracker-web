@@ -80,6 +80,25 @@
   <p id="trainStatus" role="status">수집 대기 · 자동 판정 횟수는 정답 라벨로 사용하지 않습니다.</p>
   <p>수집 후 CSV를 저장하세요. 저장 전 새로고침·브라우저 종료 시 데이터가 사라질 수 있습니다. 같은 기록을 학습·시험 데이터에 나누어 섞지 마세요. BLE는 이 원시 데이터 수집을 지원하지 않습니다. USB를 쓸 수 없으면 트래커와 같은 Wi-Fi에 연결한 기기에서 http://stack-01.local/ (또는 NET 명령이 알려 주는 IP 주소)을 열어 수집하세요. 이 공개 페이지(https)는 http 장치에 접속할 수 없어 트래커가 수집 페이지를 직접 제공합니다.</p>
 </fieldset>
+<details id="tuningPanel">
+  <summary>원격 센서 판정 튜닝 · 적용값 조회 / 직전 설정 복원</summary>
+  <p>1.8.2-tuning 이상, Wi-Fi·MQTT 연결과 기기에 미리 저장한 PIN이 필요합니다. 수집·운동을 멈추고 1초 이상 고정한 뒤 변경하세요. OTA 설치용 정지 기준은 변경하지 않습니다.</p>
+  <p><label>트래커 ID <input id="tuneTracker" placeholder="tracker-xxxxxxxxxxxx" maxlength="20"></label>
+  <label>PIN <input id="tunePin" type="password" maxlength="16" autocomplete="off"></label>
+  <button id="tuneGet">적용값 조회</button></p>
+  <div class="table"><table><thead><tr><th>항목</th><th>변경할 값</th><th>범위 / 의미</th></tr></thead><tbody>
+  <tr><td><label for="tune_rest_std_g">정지 가속도 표준편차</label></td><td><input id="tune_rest_std_g" type="number" step="0.0005" min="0.001" max="0.02"></td><td>0.001~0.02 g · 작을수록 정지 판정 엄격</td></tr>
+  <tr><td><label for="tune_rest_gyro_dps">정지 자이로 상한</label></td><td><input id="tune_rest_gyro_dps" type="number" step="0.1" min="0.5" max="10"></td><td>0.5~10 °/s</td></tr>
+  <tr><td><label for="tune_rest_acc_mps2">정지 수직 가속도 상한</label></td><td><input id="tune_rest_acc_mps2" type="number" step="0.01" min="0.02" max="0.3"></td><td>0.02~0.3 m/s²</td></tr>
+  <tr><td><label for="tune_phase_vel">방향 판정 문턱</label></td><td><input id="tune_phase_vel" type="number" step="0.005" min="0.01" max="0.15"></td><td>0.01~0.15 · 내부 누설 적분값, 실제 속도 아님</td></tr>
+  <tr><td><label for="tune_phase_acc_mps2">시작·감속 가속도 문턱</label></td><td><input id="tune_phase_acc_mps2" type="number" step="0.01" min="0.05" max="0.6"></td><td>0.05~0.6 m/s²</td></tr>
+  <tr><td><label for="tune_return_ratio">출발 높이 복귀 허용 비율</label></td><td><input id="tune_return_ratio" type="number" step="0.01" min="0.05" max="0.3"></td><td>0.05~0.3 · 상승 높이의 비율 또는 2cm 중 큰 값</td></tr>
+  </tbody></table></div>
+  <p><button id="tuneApply">입력값 저장·적용</button> <button id="tuneRestore">직전 설정 복원</button> <button id="tuneExport">확인한 설정 JSON 저장</button></p>
+  <p id="tuneStatus" role="status">먼저 적용값을 조회하세요. PIN은 브라우저에 저장하지 않습니다.</p>
+  <pre id="tuneState" style="white-space:pre-wrap"></pre>
+  <p>입력값은 적용 전 초안입니다. 아래 기기 응답이 실제 적용값입니다. 한 번에 한 항목씩 변경하고 동일 조건에서 횟수·실측 거리를 비교하세요. 복원은 직전 값과 현재 값을 교환합니다. 브로커의 기기 연결 구간은 평문이며 PIN만으로 안전한 운영 인증을 대신하지 못합니다.</p>
+</details>
 <h2>등록한 무게</h2>
 <p><button data-cmd="p">목록 새로고침</button> <button id="wipe">전체 삭제</button> <span id="tolInfo"></span></p>
 <div class="table">
@@ -591,6 +610,66 @@ class MqttWs {
   publish(topic, text) { const t = mqStr(topic), p = new TextEncoder().encode(text); this.raw([0x30, ...mqLen(t.length + p.length), ...t, ...p]); }
   close() { try { this.raw([0xe0, 0]); this.ws.close(); } catch (e) {} }
 }
+const tuneLimits = { rest_std_g:[.001,.02], rest_gyro_dps:[.5,10], rest_acc_mps2:[.02,.3], phase_vel:[.01,.15], phase_acc_mps2:[.05,.6], return_ratio:[.05,.3] };
+let tuneState = null, tuneDevice = '', tuneWorking = false;
+function validTuneValues(values) {
+  return values && Object.keys(values).length === 6 && Object.entries(tuneLimits).every(([k,[lo,hi]]) => typeof values[k] === 'number' && Number.isFinite(values[k]) && values[k] >= lo && values[k] <= hi);
+}
+function acceptTuneState(reply, id) {
+  if (!reply || reply.type !== 'tuning' || typeof reply.ok !== 'boolean' || !Number.isInteger(reply.revision) || reply.revision < 0 || reply.revision > 0xffffffff || !validTuneValues(reply.current) ||
+      typeof reply.has_previous !== 'boolean' || (reply.has_previous && !validTuneValues(reply.previous))) throw Error('기기 설정 응답 형식 오류');
+  tuneState = reply; tuneDevice = id;
+  for (const k of Object.keys(tuneLimits)) $('tune_' + k).value = reply.current[k];
+  $('tuneState').textContent = JSON.stringify({ device:id, revision:reply.revision, current:reply.current, previous:reply.has_previous ? reply.previous : null }, null, 2);
+}
+async function tuneRequest(op) {
+  if (tuneWorking) return;
+  const id = String($('tuneTracker').value || '').trim(), pin = String($('tunePin').value || '');
+  let client = null;
+  try {
+    if (!/^tracker-[0-9a-f]{12}$/.test(id) || pin.length < 4 || pin.length > 16 || /["\\\s]/.test(pin)) throw Error('트래커 ID와 PIN을 확인하세요');
+    if (training.active || training.pending) throw Error('학습 수집을 먼저 종료하세요');
+    const request = { op, pin, request_id:Date.now().toString(36) + '-' + Math.random().toString(36).slice(2,10) };
+    if (op !== 'tune_get') {
+      if (!tuneState || tuneDevice !== id) throw Error('이 기기의 적용값을 먼저 조회하세요');
+      request.revision = tuneState.revision;
+      if (op === 'tune_set') {
+        request.values = Object.fromEntries(Object.keys(tuneLimits).map(k => [k, $('tune_'+k).value === '' ? NaN : Number($('tune_'+k).value)]));
+        if (!validTuneValues(request.values)) throw Error('모든 입력값을 허용 범위 안으로 입력하세요');
+      } else if (!tuneState.has_previous) throw Error('복원할 직전 설정이 없습니다');
+      if (!confirm(op === 'tune_set' ? '입력값을 기기에 저장하고 적용할까요? 운동·수집을 중단해 주세요.' : '직전 설정을 복원할까요? 현재 설정은 직전 설정으로 보관됩니다.')) return;
+    }
+    tuneWorking = true; $('tuneStatus').textContent = '기기 설정 응답 대기 중…';
+    await new Promise(async (resolve,reject) => {
+      const timer = setTimeout(() => reject(Error('기기 응답 없음. 적용 여부가 불확실하므로 적용값을 다시 조회하세요')), 12000);
+      client = new MqttWs(MQ_URL, 'tune-' + request.request_id, (topic,text) => {
+        try {
+          if (topic === 'tracker/'+id+'/train/ctl' && text.startsWith('TRAIN,DENIED,')) throw Error(text.trim());
+          if (topic !== 'tracker/'+id+'/tune/state') return;
+          const reply = JSON.parse(text);
+          if (reply.request_id !== request.request_id) return;
+          acceptTuneState(reply,id);
+          if (!reply.ok) throw Error('기기 거절: ' + reply.error + ' · 응답에 현재값을 표시했습니다');
+          clearTimeout(timer); resolve();
+        } catch(e) { clearTimeout(timer); reject(e); }
+      }, () => { clearTimeout(timer); reject(Error('연결 끊김. 적용값을 다시 조회하세요')); });
+      try {
+        await client.connect(); client.subscribe('tracker/'+id+'/tune/state'); client.subscribe('tracker/'+id+'/train/ctl');
+        client.publish('tracker/'+id+'/train/cmd', JSON.stringify(request));
+      } catch(e) { clearTimeout(timer); reject(e); }
+    });
+    $('tuneStatus').textContent = '기기 적용값 확인 완료 · 설정 버전 ' + tuneState.revision;
+  } catch(e) { $('tuneStatus').textContent = e.message; }
+  finally { tuneWorking = false; if (client) client.close(); }
+}
+$('tuneGet').onclick = () => tuneRequest('tune_get');
+$('tuneApply').onclick = () => tuneRequest('tune_set');
+$('tuneRestore').onclick = () => tuneRequest('tune_restore');
+$('tuneExport').onclick = () => {
+  if (!tuneState || tuneDevice !== String($('tuneTracker').value || '').trim()) { $('tuneStatus').textContent = '설정을 먼저 조회하세요'; return; }
+  const url = URL.createObjectURL(new Blob([JSON.stringify({ device:tuneDevice, captured_at:new Date().toISOString(), ...tuneState },null,2)],{type:'application/json'}));
+  const a = document.createElement('a'); a.href=url; a.download=tuneDevice+'-tuning-r'+tuneState.revision+'.json'; a.click(); setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
 let mq = null, mqTopic = '', mqPin = '';
 const mqCmd = (op, extra = {}) => { if (mq) mq.publish(mqTopic + '/train/cmd', JSON.stringify({ op, pin: mqPin, ...extra })); };
 function mqSample(v) {
