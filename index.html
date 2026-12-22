@@ -268,10 +268,10 @@ function timeout(promise, ms, label) {
   let timer;
   return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label + ' 시간 초과')), ms); })]).finally(() => clearTimeout(timer));
 }
-async function waitForData() {
-  const deadline=Date.now()+6000;
-  while (!lastDataAt && !stopping && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,100));
-  if (!lastDataAt) throw Error('실시간 데이터 수신 시간 초과 · '+bleDiagnosticText());
+function updateBleDataStatus() {
+  $('msg').textContent = lastDataAt && Date.now()-lastDataAt<=6000
+    ? '블루투스 연결됨 · 실시간 수신 중'
+    : '블루투스 연결 유지 중 · 운동 데이터 수신 대기';
 }
 
 let pending = [];
@@ -499,19 +499,13 @@ $('connectBle').onclick = async () => {
     await send('o');
     await send('p');
     await send('h');
-    bleStage('6/6 · 구독 완료 · 첫 운동 데이터 대기 (최대 6초)');
+    bleStage('6/6 · 구독 완료 · 운동 데이터 수신 대기 (연결 유지)');
     $('disconnect').disabled = false;
     $('msg').textContent = '블루투스 연결됨 · 데이터 확인 중…';
-    await waitForData();
-    $('msg').textContent = '블루투스 연결됨 · 실시간 수신 중';
+    updateBleDataStatus();
     recovering = 0;
     if (otaPlan) otaVerify();
-    watchdog = setInterval(() => {
-      if (Date.now() - lastDataAt > 6000) {
-        error = new Error('6초 동안 운동 데이터가 없습니다. 다시 연결하세요');
-        dev.gatt.disconnect();
-      }
-    }, 1000);
+    watchdog = setInterval(updateBleDataStatus, 1000);
     await closed;
   } catch (e) {
     if (!stopping) error = e;

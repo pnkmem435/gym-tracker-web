@@ -67,6 +67,12 @@ $('tuneTracker').value='tracker-000000000001';$('tunePin').value='1234';
   assert.equal(run('bleDiag.error'),'render failure');
   assert.ok(run('lastDataAt')>0);
   console.log('PASS: actual sensor frame, fragmented BLE DataView, malformed line and render-error recovery');
+  run('lastDataAt=0; updateBleDataStatus()');
+  assert.match(nodes.get('msg').textContent,/연결 유지/);
+  run('lastDataAt=Date.now()-60000; updateBleDataStatus()');
+  assert.match(nodes.get('msg').textContent,/연결 유지/);
+  run('lastDataAt=Date.now(); updateBleDataStatus()');
+  assert.match(nodes.get('msg').textContent,/실시간 수신 중/);
   run(`
     recovering=2;writer=null;port=null;
     const realTimeout=timeout;
