@@ -1,8 +1,8 @@
 {
   "target": "xiao_esp32c3_stack01",
-  "version": "stack-01-mqtt-1.6.1-ota",
-  "build": 2026122202,
-  "url": "https://pnkmem435.github.io/gym-tracker-web/firmware/stack-01/stack-01-mqtt-1.6.1-ota-2026122202.bin",
-  "size": 1545968,
-  "sha256": "ee5d3971789b37ac50573e4edbcc3fef85fcc6f36eed2434c0f9df6c925f0c68"
+  "version": "stack-01-mqtt-1.6.2-ota",
+  "build": 2026122203,
+  "url": "https://pnkmem435.github.io/gym-tracker-web/firmware/stack-01/stack-01-mqtt-1.6.2-ota-2026122203.bin",
+  "size": 1546448,
+  "sha256": "cdbcf9c50696461c870c132c2c8055436ed1bb5fb02eaf87784490381e61bb8e"
 }
