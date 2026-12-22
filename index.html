@@ -448,22 +448,35 @@ $('connectBle').onclick = async () => {
     $('disconnect').disabled = false;
     bleStage('2/6 · GATT 연결 중 (최대 8초)');
     let server = await timeout(dev.gatt.connect(), 8000, 'BLE 연결'), svc = null, lastErr = null;
-    for (let i = 0; i < 4 && !svc; i++) {  // 안드로이드는 연결 직후 서비스 목록이 비어 있을 수 있어 다시 찾고, 2번째 실패 뒤엔 재연결한다
+    for (let i = 0; i < 2 && !svc; i++) {
       if (stopping) throw Error('연결 취소');
       await new Promise(r => setTimeout(r, 1000));
-      bleStage('3/6 · 서비스 조회 '+(i+1)+'/4 (최대 5초)');
-      try { svc = await timeout(server.getPrimaryService(NUS), 5000, '서비스 조회'); }
+      bleStage('3/6 · 서비스 조회 '+(i+1)+'/2 (최대 8초)');
+      try {
+        if (i === 0) {
+          const services = await timeout(server.getPrimaryServices(), 8000, '서비스 목록 조회');
+          svc = services.find(s => s.uuid.toLowerCase() === NUS.toLowerCase());
+          if (!svc) throw Error('트래커 UART 서비스가 목록에 없습니다');
+        } else svc = await timeout(server.getPrimaryService(NUS), 8000, '서비스 조회');
+      }
       catch (e) {
         if (stopping) throw e;
         lastErr = e;
-        if (i === 1) { dev.gatt.disconnect(); await new Promise(r => setTimeout(r, 800)); server = await timeout(dev.gatt.connect(), 8000, 'BLE 재연결'); closed = watch(); }
+        // Promise timeout does not cancel Android's GATT request. Close that link before another query.
+        dev.gatt.disconnect();
+        if (i === 0) {
+          bleStage('3/6 · 조회 실패 · 이전 연결 종료 후 재연결');
+          await new Promise(r => setTimeout(r, 1000));
+          if (stopping) throw Error('연결 취소');
+          closed = watch();
+          server = await timeout(dev.gatt.connect(), 8000, 'BLE 재연결');
+        }
       }
     }
     if (!svc) {
-      let seen = '없음';
-      bleStage('3/6 · 서비스 진단 조회 (최대 5초)');
-      try { seen = (await timeout(server.getPrimaryServices(), 5000, '서비스 진단 조회')).map(x => x.uuid.slice(0, 8)).join(', ') || '없음'; } catch (e) { seen='조회 실패: '+e.message; }
-      throw new Error(lastErr.message + ' [' + (dev.name || '이름 없음') + ' / 본 서비스: ' + seen + ']');
+      const failure = new Error('서비스 조회 실패: '+lastErr.message+' · 폰의 블루투스를 껐다 켠 뒤 다시 연결해 주세요');
+      failure.noRetry = true;
+      throw failure;
     }
     if (stopping) throw Error('연결 취소');
     bleStage('4/6 · 명령 채널 조회 (최대 5초)');
@@ -503,7 +516,7 @@ $('connectBle').onclick = async () => {
   } catch (e) {
     if (!stopping) error = e;
   } finally {
-    const retry = !otaPlan && !stopping && rememberedDevice && recovering < 2;
+    const retry = !error?.noRetry && !otaPlan && !stopping && rememberedDevice && recovering < 2;
     clearInterval(watchdog);
     if (dev && onClosed) dev.removeEventListener('gattserverdisconnected', onClosed);
     if (tx && onValue) tx.removeEventListener('characteristicvaluechanged', onValue);
