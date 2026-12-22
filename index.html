@@ -58,6 +58,13 @@
 <fieldset id="trainingSettings" hidden>
   <legend>실제 기구 학습 데이터 · USB 100Hz</legend>
   <p>기구에 최종 부착한 상태로 USB 연결하세요(USB가 필수는 아닙니다. 아래 Wi-Fi 수집 안내 참고). 하나의 기록에는 하나의 라벨을 선택하고, 5분 이내로 수집하세요. 운동 라벨에는 느린 반복·빠른 반복·중간 정지 후 재개도 포함합니다.</p>
+  <p><label>수집 방식 <select id="trainVia"><option value="usb">USB</option><option value="mqtt">Wi-Fi (MQTT, USB 불필요)</option></select></label>
+  <span id="trainMqOpts" hidden>
+    <label>트래커 ID <input id="trainTracker" placeholder="tracker-xxxxxxxxxxxx" maxlength="20" style="width:13em"></label>
+    <label>PIN <input id="trainPin" type="password" autocomplete="off" maxlength="16" style="width:7em"></label>
+    <button id="trainSetPin" type="button">기기에 PIN 저장</button>
+  </span></p>
+  <p id="trainMqHelp" hidden>Wi-Fi 방식: 트래커가 샘플을 MQTT로 보내고 이 페이지가 wss로 받습니다. 트래커에 이 기능이 들어간 새 펌웨어가 올라가 있어야 합니다(없으면 25초 뒤 시작 실패로 끝납니다). 처음 한 번 USB 또는 블루투스로 연결해 PIN(4~16자)을 입력하고 <b>기기에 PIN 저장</b>을 누르세요. 트래커 ID는 연결 후 <code>NET</code> 명령(Wi-Fi·MQTT 상태 버튼)의 <code>id=</code>에 나옵니다. PIN이 없으면 원격 시작이 거절됩니다. Wi-Fi 신호가 약하면 샘플이 늦게 도착할 수 있으며, 못 받은 샘플은 기기가 다시 보내고 끝내 못 받으면 누락으로 표시됩니다.</p>
   <p><label>기구 ID <input id="trainMachine" value="stack-01" maxlength="40" style="width:9em"></label>
   <label>운동명 <input id="trainExercise" placeholder="예: 랫풀다운" maxlength="60" style="width:10em"></label>
   <label>실제 무게 kg(선택) <input id="trainKg" type="number" min="0" step="0.5"></label></p>
@@ -462,17 +469,116 @@ $('save').onclick = () => { const kg = Number($('kg').value); if (kg > 0) { $('w
 $('wipe').onclick = () => { if (confirm('등록한 무게를 모두 삭제할까요?')) send('x'); };
 $('setTol').onclick = () => { const mm = Math.round(Number($('tol').value)); if (mm >= 1 && mm <= 100) send('a' + mm); };
 const training = { active: false, pending: false, rows: [], meta: null, timer: null, exported: true };
-const trainFields = ['trainMachine','trainExercise','trainKg','trainLabel','trainSplit'];
-const trainReason = { stopped: '정상 종료', limit: '최대 시간(5분) 도달', interrupted: '수집 중단', heartbeat_timeout: '기기가 5초간 응답 신호를 못 받아 종료', data_timeout: '3초간 기기 응답·데이터 없음(기기가 정지 상태가 아니거나 학습 수집 펌웨어가 아닐 수 있음)', write_failed: 'USB 쓰기 실패', start_failed: '시작 명령 전송 실패', stop_failed: '종료 명령 전송 실패' };
+const trainFields = ['trainMachine','trainExercise','trainKg','trainLabel','trainSplit','trainVia','trainTracker','trainPin'];
+$('trainVia').onchange = () => { const m = $('trainVia').value === 'mqtt'; $('trainMqOpts').hidden = $('trainMqHelp').hidden = !m; };
+const trainReason = { stopped: '정상 종료', limit: '최대 시간(5분) 도달', interrupted: '수집 중단', heartbeat_timeout: '기기가 5초간 응답 신호를 못 받아 종료', data_timeout: '3초간 기기 응답·데이터 없음(기기가 정지 상태가 아니거나 학습 수집 펌웨어가 아닐 수 있음)', write_failed: 'USB 쓰기 실패', start_timeout: '25초 안에 기기가 시작하지 않음(Wi-Fi·MQTT 연결 확인)', denied_no_pin: 'PIN 미설정', denied_bad_pin: 'PIN 불일치', denied_busy: '기기가 정지 상태 아님', start_failed: '시작 명령 전송 실패', stop_failed: '종료 명령 전송 실패' };
 function trainingStatus(force = false) {
   if (!force && Date.now() - training.uiAt < 500) return;
   training.uiAt = Date.now();
   const hz = training.elapsed ? (training.rows.length - 1) * 1e6 / training.elapsed : 0;
   $('trainStatus').textContent = `${training.meta?.label || ''} · ${training.rows.length}샘플 · ${hz.toFixed(1)}Hz · 누락 ${training.missing || 0} · 최대 간격 ${((training.maxGap || 0)/1000).toFixed(1)}ms · ${training.active ? '수집 중' : training.pending ? '기기 응답 대기' : trainReason[training.meta?.reason] || training.meta?.reason || '대기'}`;
 }
+// ---- Wi-Fi(MQTT over wss) 수집: 트래커가 tracker/<ID>/train/data·ctl로 발행하고, 이 페이지가 train/cmd로 시작·종료·확인(ack)을 보낸다 ----
+const MQ_URL = 'wss://api.pnkslab.com/mqtt';
+const mqStr = s => { const b = new TextEncoder().encode(s); return [b.length >> 8, b.length & 255, ...b]; };
+const mqLen = n => { const o = []; do { let d = n % 128; n = Math.floor(n / 128); if (n > 0) d |= 128; o.push(d); } while (n > 0); return o; };
+class MqttWs {
+  constructor(url, clientId, onPublish, onClose) { Object.assign(this, { url, clientId, onPublish, onClose, buf: new Uint8Array(0), id: 1, ready: false }); }
+  connect() {
+    return new Promise((resolve, reject) => {
+      const ws = this.ws = new WebSocket(this.url, 'mqtt'); ws.binaryType = 'arraybuffer';
+      const timer = setTimeout(() => { reject(Error('MQTT 서버 응답 없음')); ws.close(); }, 8000);
+      this.ok = () => { clearTimeout(timer); this.ready = true; this.ping = setInterval(() => this.raw([0xc0, 0]), 15000); resolve(); };
+      this.fail = c => { clearTimeout(timer); reject(Error('MQTT 거부 코드 ' + c)); ws.close(); };
+      ws.onopen = () => { const id = mqStr(this.clientId); this.raw([0x10, ...mqLen(10 + id.length), 0, 4, 77, 81, 84, 84, 4, 2, 0, 30, ...id]); };
+      ws.onmessage = e => this.feed(new Uint8Array(e.data));
+      ws.onclose = () => { clearTimeout(timer); clearInterval(this.ping); const was = this.ready; this.ready = false; if (!was) reject(Error('MQTT 연결 실패')); else this.onClose(); };
+    });
+  }
+  feed(d) {
+    const b = new Uint8Array(this.buf.length + d.length); b.set(this.buf); b.set(d, this.buf.length); this.buf = b;
+    for (;;) {
+      if (this.buf.length < 2) return;
+      let i = 1, len = 0, m = 1, x;
+      do { if (i >= this.buf.length) return; x = this.buf[i++]; len += (x & 127) * m; m *= 128; } while ((x & 128) && i < 5);
+      if (this.buf.length < i + len) return;
+      const type = this.buf[0] >> 4, flags = this.buf[0] & 15, body = this.buf.slice(i, i + len);
+      this.buf = this.buf.slice(i + len);
+      if (type === 2) body[1] === 0 ? this.ok() : this.fail(body[1]);
+      else if (type === 3) {
+        const tl = (body[0] << 8) | body[1], topic = new TextDecoder().decode(body.slice(2, 2 + tl)), qos = (flags >> 1) & 3;
+        let p = 2 + tl;
+        if (qos) { const id = (body[p] << 8) | body[p + 1]; p += 2; if (qos === 1) this.raw([0x40, 2, id >> 8, id & 255]); }
+        this.onPublish(topic, new TextDecoder().decode(body.slice(p)));
+      }
+    }
+  }
+  raw(a) { if (this.ws && this.ws.readyState === 1) this.ws.send(new Uint8Array(a)); }
+  subscribe(topic) { const t = mqStr(topic), id = this.id++; this.raw([0x82, ...mqLen(2 + t.length + 1), id >> 8, id & 255, ...t, 0]); }
+  publish(topic, text) { const t = mqStr(topic), p = new TextEncoder().encode(text); this.raw([0x30, ...mqLen(t.length + p.length), ...t, ...p]); }
+  close() { try { this.raw([0xe0, 0]); this.ws.close(); } catch (e) {} }
+}
+let mq = null, mqTopic = '', mqPin = '';
+const mqCmd = (op, extra = {}) => { if (mq) mq.publish(mqTopic + '/train/cmd', JSON.stringify({ op, pin: mqPin, ...extra })); };
+function mqSample(v) {
+  if (training.seen.has(v[0])) return;  // 재전송으로 다시 온 샘플
+  training.seen.add(v[0]);
+  if (training.firstUs === null) training.firstUs = v[1];
+  training.rows.push({ values: v, ms: 0, gap: 0 });
+  training.maxSeq = Math.max(training.maxSeq, v[0]);
+  while (training.seen.has(training.contig + 1)) training.contig++;
+  training.missing = training.maxSeq - training.rows.length;
+  training.elapsed = Math.max(training.elapsed, (v[1] - training.firstUs) >>> 0);
+  training.lastSample = Date.now(); training.exported = false;
+  mqCheckEnd(); trainingStatus();
+}
+function mqFinalize() {  // 도착 순서가 아니라 seq 순서로 정리하고 간격·누락을 다시 계산한다
+  training.rows.sort((a, b) => a.values[0] - b.values[0]);
+  let prev = null, elapsed = 0, maxGap = 0;
+  for (const r of training.rows) {
+    let gap = 0;
+    if (prev !== null) { gap = (r.values[1] - prev) >>> 0; elapsed += gap; maxGap = Math.max(maxGap, gap); }
+    prev = r.values[1]; r.ms = elapsed / 1000; r.gap = gap / 1000;
+  }
+  training.elapsed = elapsed; training.maxGap = maxGap;
+  training.missing = Math.max(training.maxSeq - training.rows.length, (training.meta.device_total || 0) - training.rows.length);
+}
+function mqCheckEnd() {  // 종료 신호 뒤에도 남은 샘플을 받은 다음에 마친다
+  const e = training.endMsg;
+  if (!e || !training.active) return;
+  if (training.contig >= e.total || Date.now() - training.endAt > 15000) {
+    training.meta.device_total = e.total; training.meta.late_ticks = e.late;
+    mqCmd('bye'); finishTraining(e.reason);
+  }
+}
+function mqTick() {
+  const now = Date.now();
+  if (training.pending) {
+    if (now - training.started > 25000) { finishTraining('start_timeout'); return; }
+    mqCmd('start');
+  } else if (training.active) {
+    mqCmd('ack', { seq: training.contig });
+    if (training.stopAt) { if (now - training.stopAt > 30000) { finishTraining('stop_failed'); return; } mqCmd('stop'); }
+    else if (now - training.lastSample > 20000) { mqCmd('stop'); finishTraining('data_timeout'); return; }
+    mqCheckEnd();
+  }
+}
+function mqPublish(topic, text) {
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    if (line.startsWith('TRAIN,DENIED,')) {
+      const why = line.split(',')[2], hint = { no_pin: '기기에 PIN이 저장돼 있지 않습니다(USB/블루투스로 PIN 저장 필요)', bad_pin: 'PIN이 틀립니다', busy: '기기가 정지 상태가 아니거나 다른 수집·보정 중입니다' }[why] || why;
+      if (training.pending || training.active) { finishTraining('denied_' + why); $('trainStatus').textContent = '원격 수집 거절: ' + hint; }
+      continue;
+    }
+    const msg = parseLine(line);
+    if (msg && msg.type.startsWith('train-')) trainingMessage(msg);
+  }
+}
 function finishTraining(reason) {
   training.active = training.pending = false;
   clearInterval(training.timer); training.timer = null;
+  if (training.via === 'mqtt') { mqFinalize(); if (mq) { mq.close(); mq = null; } }
   if (training.meta) training.meta.reason = reason;
   trainFields.forEach(id => $(id).disabled = false);
   $('trainStart').disabled = false; $('trainStop').disabled = true;
@@ -488,10 +594,15 @@ function trainingMessage(msg) {
   }
   if (msg.type === 'train-end') {
     if (!training.meta || (!training.active && !training.pending)) return;
+    if (training.via === 'mqtt') {
+      if (!training.endMsg) { training.endMsg = msg; training.endAt = Date.now(); }
+      mqCheckEnd(); return;
+    }
     training.missing = Math.max(training.missing, msg.total - training.rows.length);
     training.meta.device_total = msg.total; training.meta.late_ticks = msg.late;
     finishTraining(msg.reason); return;
   }
+  if (training.via === 'mqtt') { if (training.active || training.pending) mqSample(msg.values); return; }
   if (!training.active) return;
   const v = msg.values;
   if (v[0] <= training.lastSeq) { ++training.bad; return; }
@@ -506,12 +617,20 @@ function trainingMessage(msg) {
   training.rows.push({ values: v, ms: training.elapsed / 1000, gap: gap / 1000 });
   training.exported = false; trainingStatus();
 }
+$('trainSetPin').onclick = async () => {
+  const pin = String($('trainPin').value || '');
+  if (pin.length < 4 || pin.length > 16 || /["\\\s]/.test(pin)) { $('trainStatus').textContent = 'PIN은 4~16자(공백·따옴표·역슬래시 제외)로 입력하세요'; return; }
+  if (!writer || stopping) { $('trainStatus').textContent = '먼저 USB 또는 블루투스로 트래커에 연결하세요'; return; }
+  try { await send('TRAINPIN ' + pin); $('trainStatus').textContent = 'PIN 저장 명령을 보냈습니다. 기기 응답 메시지를 확인하세요'; }
+  catch (e) { $('trainStatus').textContent = 'PIN 저장 실패: ' + e.message; }
+};
 $('toggleTrain').onclick = () => {
   $('trainingSettings').hidden = !$('trainingSettings').hidden;
   $('toggleTrain').setAttribute('aria-expanded', String(!$('trainingSettings').hidden));
 };
 $('trainStart').onclick = async () => {
-  if (!port || !writer || stopping) { $('trainStatus').textContent = 'USB로 연결하세요. BLE는 학습 원시 수집을 지원하지 않습니다. USB를 쓸 수 없으면 트래커와 같은 Wi-Fi에서 트래커의 http 주소로 접속하세요.'; return; }
+  const via = $('trainVia').value === 'mqtt' ? 'mqtt' : 'usb';
+  if (via === 'usb' && (!port || !writer || stopping)) { $('trainStatus').textContent = 'USB로 연결하세요. BLE는 학습 원시 수집을 지원하지 않습니다. USB를 쓸 수 없으면 트래커와 같은 Wi-Fi에서 트래커의 http 주소로 접속하세요.'; return; }
   if (training.active || training.pending) return;
   if (training.rows.length && !training.exported) { $('trainStatus').textContent = '이전 학습 CSV를 먼저 저장하세요'; return; }
   const machine = String($('trainMachine').value || '').trim(), exercise = String($('trainExercise').value || '').trim();
@@ -522,13 +641,29 @@ $('trainStart').onclick = async () => {
       !['exercise','rest','vibration','impact','pin_change','touch'].includes(label) || !['train','validation','test'].includes(split)) {
     $('trainStatus').textContent = '기구 ID·운동명·라벨·데이터 구분과 실제 무게를 확인하세요'; return;
   }
+  const trackerId = String($('trainTracker').value || '').trim(), pin = String($('trainPin').value || '');
+  if (via === 'mqtt' && (!/^tracker-[0-9a-f]{12}$/.test(trackerId) || pin.length < 4 || pin.length > 16)) {
+    $('trainStatus').textContent = '트래커 ID(tracker-12자리 16진수)와 PIN(4~16자)을 확인하세요'; return;
+  }
   const now = Date.now();
-  Object.assign(training, { pending: true, active: false, rows: [], lastSeq: 0, prevUs: null, elapsed: 0, maxGap: 0, missing: 0, bad: 0,
+  Object.assign(training, { via, seen: new Set(), contig: 0, maxSeq: 0, firstUs: null, endMsg: null, endAt: 0, stopAt: 0,
+    pending: true, active: false, rows: [], lastSeq: 0, prevUs: null, elapsed: 0, maxGap: 0, missing: 0, bad: 0,
     exported: true, started: now, lastSample: now,
     meta: { session: now.toString(36) + '-' + Math.random().toString(36).slice(2,8), recorded_at: new Date(now).toISOString(), machine, exercise, kg, label, split, reason: 'pending' } });
   trainFields.forEach(id => $(id).disabled = true);
   $('trainTruth').value = ''; $('trainStart').disabled = true; $('trainStop').disabled = false; $('trainSave').disabled = true;
   trainingStatus(true);
+  if (via === 'mqtt') {
+    mqTopic = 'tracker/' + trackerId; mqPin = pin;
+    training.timer = setInterval(mqTick, 1000);
+    try {
+      mq = new MqttWs(MQ_URL, 'web-' + Math.random().toString(36).slice(2, 10), mqPublish, () => { if (training.active || training.pending) $('trainStatus').textContent = 'MQTT 연결이 끊겼습니다. 기기가 확인 신호를 못 받으면 자동 종료합니다'; });
+      await mq.connect();
+      mq.subscribe(mqTopic + '/train/data'); mq.subscribe(mqTopic + '/train/ctl');
+      mqCmd('start');
+    } catch (e) { finishTraining('start_failed'); $('trainStatus').textContent = 'MQTT 연결 실패: ' + e.message; }
+    return;
+  }
   training.timer = setInterval(async () => {
     if (Date.now() - (training.pending ? training.started : training.lastSample) > 3000) {
       finishTraining('data_timeout'); send('TRAIN STOP').catch(() => {}); return;
@@ -540,6 +675,7 @@ $('trainStart').onclick = async () => {
 $('trainStop').onclick = async () => {
   if (!training.active && !training.pending) return;
   $('trainStop').disabled = true;
+  if (training.via === 'mqtt') { training.stopAt = Date.now(); mqCmd('stop'); return; }
   try { await send('TRAIN STOP'); } catch (e) { finishTraining('stop_failed'); }
 };
 function trainingCsv() {
