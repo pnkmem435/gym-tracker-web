@@ -55,6 +55,7 @@
   <p>USB 또는 블루투스 연결 후 2.4GHz Wi-Fi 정보를 입력하세요. 비밀번호는 브라우저에 저장하지 않습니다. 현재 BLE 설정 전송은 암호화·페어링을 강제하지 않으므로 신뢰할 수 있는 장소에서 사용하세요.</p>
 </fieldset>
 <ul id="warns" role="alert"></ul>
+<details><summary>블루투스 수신 진단</summary><pre id="bleDiagnostics" style="white-space:pre-wrap">연결 대기</pre></details>
 <fieldset id="trainingSettings" hidden>
   <legend>실제 기구 학습 데이터 · USB 100Hz</legend>
   <p>기구에 최종 부착한 상태로 USB 연결하세요(USB가 필수는 아닙니다. 아래 Wi-Fi 수집 안내 참고). 하나의 기록에는 하나의 라벨을 선택하고, 5분 이내로 수집하세요. 운동 라벨에는 느린 반복·빠른 반복·중간 정지 후 재개도 포함합니다.</p>
@@ -191,6 +192,29 @@ const reps = [], vels = [];
 let writer = null, reader = null, port = null;
 let stopping = false, writes = Promise.resolve();
 let lastDataAt = 0, lastDeviceMs = null, rememberedDevice = null, recovering = 0, restoring = false;
+let bleDiag = { notifications:0, bytes:0, lines:0, data:0, rejected:0, error:'' };
+function bleDiagnosticText() {
+  return `알림 ${bleDiag.notifications}회 · ${bleDiag.bytes}바이트 · 줄 ${bleDiag.lines}개 · 운동값 ${bleDiag.data}개 · 미해석 ${bleDiag.rejected}개` + (bleDiag.error ? ' · 오류: '+bleDiag.error : '');
+}
+function bleReceiver() {
+  const decoder = new TextDecoder(); let buf = '';
+  return e => {
+    try {
+      ++bleDiag.notifications; bleDiag.bytes += e.target.value.byteLength;
+      const lines = (buf + decoder.decode(e.target.value, {stream:true})).split('\n'); buf=lines.pop();
+      for (const line of lines) {
+        ++bleDiag.lines;
+        try {
+          const msg=parseLine(line);
+          if (!msg) { ++bleDiag.rejected; continue; }
+          show(msg); if (msg.type==='data') ++bleDiag.data;
+        } catch(error) { bleDiag.error=String(error.message); }
+      }
+      if (buf.length>4096) { buf=''; bleDiag.error='줄 길이 초과: 재동기화'; }
+    } catch(error) { bleDiag.error=String(error.message); }
+    $('bleDiagnostics').textContent=bleDiagnosticText();
+  };
+}
 // 기기 응답 한 건을 기다린다(OTA 설치 명령 전달 확인, 버전 조회).
 let msgWaiter = null;
 function waitMsg(re, ms) {
@@ -244,10 +268,9 @@ function timeout(promise, ms, label) {
   return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label + ' 시간 초과')), ms); })]).finally(() => clearTimeout(timer));
 }
 async function waitForData() {
-  await timeout(new Promise(resolve => {
-    const check = () => { if (lastDataAt) resolve(); else if (!stopping) setTimeout(check, 100); };
-    check();
-  }), 6000, '실시간 데이터 수신');
+  const deadline=Date.now()+6000;
+  while (!lastDataAt && !stopping && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,100));
+  if (!lastDataAt) throw Error('실시간 데이터 수신 시간 초과 · '+bleDiagnosticText());
 }
 
 let pending = [];
@@ -408,6 +431,8 @@ $('connectBle').onclick = async () => {
   writes = Promise.resolve();
   let dev = null, error = null, watchdog = null, tx = null, onValue = null, onClosed = null;
   lastDataAt = 0;
+  bleDiag = { notifications:0, bytes:0, lines:0, data:0, rejected:0, error:'' };
+  $('bleDiagnostics').textContent='연결 중 · 알림 수신 대기';
   try {
     dev = rememberedDevice || await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'GymTracker' }, { namePrefix: 'stack-01' }], optionalServices: [NUS] });
     rememberedDevice = dev;
@@ -433,14 +458,7 @@ $('connectBle').onclick = async () => {
     }
     const rx = await timeout(svc.getCharacteristic(NUS_RX), 5000, '명령 채널 조회');
     tx = await timeout(svc.getCharacteristic(NUS_TX), 5000, '알림 채널 조회');
-    const decoder = new TextDecoder();
-    let buf = '';
-    onValue = e => {
-      const lines = (buf + decoder.decode(e.target.value, { stream: true })).split('\n');
-      buf = lines.pop();
-      lines.map(parseLine).filter(Boolean).forEach(show);
-      if (buf.length > 4096) { buf = ''; $('msg').textContent = '수신 메시지 손상: 재동기화 중'; }
-    };
+    onValue = bleReceiver();
     tx.addEventListener('characteristicvaluechanged', onValue);
     await timeout(tx.startNotifications(), 5000, '알림 구독');
     writer = { write: async v => {
