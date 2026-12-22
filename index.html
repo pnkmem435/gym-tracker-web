@@ -37,6 +37,7 @@
   <button data-cmd="k">5회 캘리브레이션</button>
   <button data-cmd="t">자가 시험</button>
   <button id="toggleWifi" aria-expanded="false" aria-controls="wifiSettings">Wi-Fi·MQTT 상태</button>
+  <button id="toggleTrain" aria-expanded="false" aria-controls="trainingSettings">학습 데이터 수집</button>
   <input id="kg" type="number" min="1" step="0.5" placeholder="kg" aria-label="무게 kg">
   <button id="save">무게 측정 (무게마다 5~10회)</button>
   <input id="tol" type="number" min="1" max="100" placeholder="±mm" aria-label="허용 오차 mm">
@@ -54,6 +55,24 @@
   <p>USB 또는 블루투스 연결 후 2.4GHz Wi-Fi 정보를 입력하세요. 비밀번호는 브라우저에 저장하지 않습니다. 현재 BLE 설정 전송은 암호화·페어링을 강제하지 않으므로 신뢰할 수 있는 장소에서 사용하세요.</p>
 </fieldset>
 <ul id="warns" role="alert"></ul>
+<fieldset id="trainingSettings" hidden>
+  <legend>실제 기구 학습 데이터 · USB 100Hz</legend>
+  <p>기구에 최종 부착한 상태로 USB 연결하세요. 하나의 기록에는 하나의 라벨을 선택하고, 5분 이내로 수집하세요. 운동 라벨에는 느린 반복·빠른 반복·중간 정지 후 재개도 포함합니다.</p>
+  <p><label>기구 ID <input id="trainMachine" value="stack-01" maxlength="40" style="width:9em"></label>
+  <label>운동명 <input id="trainExercise" placeholder="예: 랫풀다운" maxlength="60" style="width:10em"></label>
+  <label>실제 무게 kg(선택) <input id="trainKg" type="number" min="0" step="0.5"></label></p>
+  <p><label>라벨 <select id="trainLabel">
+    <option value="exercise">운동 왕복</option><option value="rest">완전 정지</option>
+    <option value="vibration">주변 진동</option><option value="impact">충돌만</option>
+    <option value="pin_change">핀 교체</option><option value="touch">센서·선 접촉</option>
+  </select></label>
+  <label>데이터 구분 <select id="trainSplit"><option value="train">학습용</option><option value="validation">검증용</option><option value="test">최종 시험용</option></select></label></p>
+  <p><button id="trainStart">수집 시작</button><button id="trainStop" disabled>수집 종료</button>
+  <label>실제 반복 횟수(종료 후 입력, 선택) <input id="trainTruth" type="number" min="0" step="1"></label>
+  <button id="trainSave" disabled>학습 CSV 저장</button></p>
+  <p id="trainStatus" role="status">수집 대기 · 자동 판정 횟수는 정답 라벨로 사용하지 않습니다.</p>
+  <p>수집 후 CSV를 저장하세요. 저장 전 새로고침·브라우저 종료 시 데이터가 사라질 수 있습니다. 같은 기록을 학습·시험 데이터에 나누어 섞지 마세요. BLE는 이 원시 데이터 수집을 지원하지 않습니다.</p>
+</fieldset>
 <h2>등록한 무게</h2>
 <p><button data-cmd="p">목록 새로고침</button> <button id="wipe">전체 삭제</button> <span id="tolInfo"></span></p>
 <div class="table">
@@ -102,6 +121,20 @@
 // parser-begin
 function parseLine(line) {
   const p = line.trim().split(',');
+  if (p[0] === 'S' && p.length === 12) {
+    if (p.slice(1).some(v => !/^-?\d+$/.test(v))) return null;
+    const v = p.slice(1).map(Number);
+    if (v.some(n => !Number.isSafeInteger(n)) || v[0] < 1 || v[0] > 30000 || v[1] < 0 || v[1] > 0xffffffff ||
+        v.slice(2, 8).some(n => n < -32768 || n > 32767) || v[8] < -1 || v[8] > 65535 ||
+        v.slice(9).some(n => n < 0 || n > 0xffffffff)) return null;
+    return { type: 'train-sample', values: v };
+  }
+  if (p[0] === 'TRAIN' && p[1] === 'BEGIN' && p.length === 8 && /^[0-9a-f]{16}$/i.test(p[2]) &&
+      /^[\w.-]{1,40}$/.test(p[3]) && p[4] === '100' && p[5] === '4096' && p[6] === '64' && /^tracker-[0-9a-f]{12}$/.test(p[7]))
+    return { type: 'train-begin', boot: p[2], fw: p[3], device: p[7] };
+  if (p[0] === 'TRAIN' && p[1] === 'END' && p.length === 5 && /^\d+$/.test(p[2]) && /^\d+$/.test(p[3]) &&
+      Number(p[2]) <= 30000 && Number(p[3]) <= 0xffffffff && ['stopped','interrupted','heartbeat_timeout','limit'].includes(p[4]))
+    return { type: 'train-end', total: Number(p[2]), late: Number(p[3]), reason: p[4] };
   if (p[0] === 'EVT' && p.length >= 5) {
     const event = parseLine(p.slice(3).join(','));
     if (!event || event.type !== 'rep' || !/^\d+$/.test(p[2])) return null;
@@ -175,6 +208,7 @@ function showWeights({ tol, min }) {
 }
 
 function show(msg) {
+  if (msg.type.startsWith('train-')) { trainingMessage(msg); return; }
   if (msg.type === 'session') {
     if (msg.oldest > 1 && !seenEvents.has(msg.boot + ':' + (msg.oldest - 1)))
       $('warns').appendChild(document.createElement('li')).textContent = '보드에는 최근 64건만 남습니다. 이전 누락 기록은 복구할 수 없습니다.';
@@ -281,6 +315,7 @@ $('connect').onclick = async () => {
     if (!stopping) error = e;
   } finally {
     stopping = true;
+    if (training.active || training.pending) finishTraining('usb_disconnected');
     $('disconnect').disabled = true;
     if (reader) { reader.releaseLock(); reader = null; }
     await writes.catch(() => {});
@@ -426,6 +461,110 @@ $('installOta').onclick = async () => {
 $('save').onclick = () => { const kg = Number($('kg').value); if (kg > 0) { $('warns').replaceChildren(); send('w' + kg); } };
 $('wipe').onclick = () => { if (confirm('등록한 무게를 모두 삭제할까요?')) send('x'); };
 $('setTol').onclick = () => { const mm = Math.round(Number($('tol').value)); if (mm >= 1 && mm <= 100) send('a' + mm); };
+const training = { active: false, pending: false, rows: [], meta: null, timer: null, exported: true };
+const trainFields = ['trainMachine','trainExercise','trainKg','trainLabel','trainSplit'];
+function trainingStatus(force = false) {
+  if (!force && Date.now() - training.uiAt < 500) return;
+  training.uiAt = Date.now();
+  const hz = training.elapsed ? (training.rows.length - 1) * 1e6 / training.elapsed : 0;
+  $('trainStatus').textContent = `${training.meta?.label || ''} · ${training.rows.length}샘플 · ${hz.toFixed(1)}Hz · 누락 ${training.missing || 0} · 최대 간격 ${((training.maxGap || 0)/1000).toFixed(1)}ms · ${training.active ? '수집 중' : training.pending ? '기기 응답 대기' : training.meta?.reason || '대기'}`;
+}
+function finishTraining(reason) {
+  training.active = training.pending = false;
+  clearInterval(training.timer); training.timer = null;
+  if (training.meta) training.meta.reason = reason;
+  trainFields.forEach(id => $(id).disabled = false);
+  $('trainStart').disabled = false; $('trainStop').disabled = true;
+  $('trainSave').disabled = !training.rows.length;
+  trainingStatus(true);
+}
+function trainingMessage(msg) {
+  if (msg.type === 'train-begin') {
+    if (!training.pending) return;
+    Object.assign(training.meta, { boot: msg.boot, fw: msg.fw, device: msg.device });
+    training.pending = false; training.active = true; training.lastSample = Date.now();
+    trainingStatus(true); return;
+  }
+  if (msg.type === 'train-end') {
+    if (!training.meta || (!training.active && !training.pending)) return;
+    training.missing = Math.max(training.missing, msg.total - training.rows.length);
+    training.meta.device_total = msg.total; training.meta.late_ticks = msg.late;
+    finishTraining(msg.reason); return;
+  }
+  if (!training.active) return;
+  const v = msg.values;
+  if (v[0] <= training.lastSeq) { ++training.bad; return; }
+  training.missing += v[0] - training.lastSeq - 1; training.lastSeq = v[0];
+  let gap = 0;
+  if (training.prevUs !== null) {
+    gap = (v[1] - training.prevUs) >>> 0;
+    if (!gap) { ++training.bad; return; }
+    training.elapsed += gap; training.maxGap = Math.max(training.maxGap, gap);
+  }
+  training.prevUs = v[1]; training.lastSample = Date.now();
+  training.rows.push({ values: v, ms: training.elapsed / 1000, gap: gap / 1000 });
+  training.exported = false; trainingStatus();
+}
+$('toggleTrain').onclick = () => {
+  $('trainingSettings').hidden = !$('trainingSettings').hidden;
+  $('toggleTrain').setAttribute('aria-expanded', String(!$('trainingSettings').hidden));
+};
+$('trainStart').onclick = async () => {
+  if (!port || !writer || stopping) { $('trainStatus').textContent = 'USB로 연결하세요. BLE는 학습 원시 수집을 지원하지 않습니다.'; return; }
+  if (training.active || training.pending) return;
+  if (training.rows.length && !training.exported) { $('trainStatus').textContent = '이전 학습 CSV를 먼저 저장하세요'; return; }
+  const machine = String($('trainMachine').value || '').trim(), exercise = String($('trainExercise').value || '').trim();
+  const kgText = String($('trainKg').value || '').trim(), kg = kgText === '' ? '' : Number(kgText);
+  const label = $('trainLabel').value, split = $('trainSplit').value;
+  if (!/^[\w-]{1,40}$/.test(machine) || !exercise || exercise.length > 60 || /[\x00-\x1f]/.test(exercise) || /^[=+\-@]/.test(exercise) ||
+      (kg !== '' && (!Number.isFinite(kg) || kg < 0 || kg > 2000)) ||
+      !['exercise','rest','vibration','impact','pin_change','touch'].includes(label) || !['train','validation','test'].includes(split)) {
+    $('trainStatus').textContent = '기구 ID·운동명·라벨·데이터 구분과 실제 무게를 확인하세요'; return;
+  }
+  const now = Date.now();
+  Object.assign(training, { pending: true, active: false, rows: [], lastSeq: 0, prevUs: null, elapsed: 0, maxGap: 0, missing: 0, bad: 0,
+    exported: true, started: now, lastSample: now,
+    meta: { session: now.toString(36) + '-' + Math.random().toString(36).slice(2,8), recorded_at: new Date(now).toISOString(), machine, exercise, kg, label, split, reason: 'pending' } });
+  trainFields.forEach(id => $(id).disabled = true);
+  $('trainTruth').value = ''; $('trainStart').disabled = true; $('trainStop').disabled = false; $('trainSave').disabled = true;
+  trainingStatus(true);
+  training.timer = setInterval(async () => {
+    if (Date.now() - (training.pending ? training.started : training.lastSample) > 3000) {
+      finishTraining('data_timeout'); send('TRAIN STOP').catch(() => {}); return;
+    }
+    try { await send('TRAIN PING'); } catch (e) { finishTraining('write_failed'); }
+  }, 1000);
+  try { await send('TRAIN START'); } catch (e) { finishTraining('start_failed'); }
+};
+$('trainStop').onclick = async () => {
+  if (!training.active && !training.pending) return;
+  $('trainStop').disabled = true;
+  try { await send('TRAIN STOP'); } catch (e) { finishTraining('stop_failed'); }
+};
+function trainingCsv() {
+  if (training.active || training.pending || !training.rows.length) throw Error('수집 종료 후 저장하세요');
+  const truthText = String($('trainTruth').value || '').trim(), truth = truthText === '' ? '' : Number(truthText);
+  if (truth !== '' && (!Number.isInteger(truth) || truth < 0 || truth > 10000)) throw Error('실제 반복 횟수를 확인하세요');
+  const m = training.meta;
+  const quality = ['stopped','limit'].includes(m.reason) && !training.missing && !training.bad && !m.late_ticks && training.maxGap <= 30000 ? 'ok' : 'review';
+  const header = 'session_id,recorded_at,device_id,boot_id,fw,machine_id,exercise,label,split,kg,actual_reps,quality,end_reason,missing_samples,max_gap_ms,late_ticks,nominal_hz,seq,device_us,elapsed_ms,gap_ms,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,tof_mm,tof_us,tof_seq';
+  const cell = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const metadata = [m.session,m.recorded_at,m.device,m.boot,m.fw,m.machine,m.exercise,m.label,m.split,m.kg,truth,quality,m.reason,training.missing,training.maxGap/1000,m.late_ticks ?? '',100];
+  return [header, ...training.rows.map(({values:v,ms,gap}) => [...metadata,v[0],v[1],ms,gap,
+    ...v.slice(2,5).map(n => (n/4096).toFixed(6)), ...v.slice(5,8).map(n => (n/64).toFixed(6)), ...v.slice(8)].map(cell).join(','))].join('\n');
+}
+$('trainSave').onclick = () => {
+  try {
+    const content = trainingCsv(), a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([content], { type: 'text/csv;charset=utf-8' }));
+    a.download = `training_${training.meta.label}_${training.meta.session}.csv`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000); training.exported = true;
+    $('trainStatus').textContent = '학습 CSV 다운로드 요청 완료 · 브라우저 다운로드 목록에서 파일을 확인하세요';
+  } catch (e) { $('trainStatus').textContent = e.message; }
+};
+window.addEventListener('beforeunload', e => {
+  if (training.active || training.pending || (training.rows.length && !training.exported)) { e.preventDefault(); e.returnValue = ''; }
+});
 $('csv').onclick = () => {
   const head = 'rep,kg,imu_estimate_cm,pin_distance_variation_cm,estimated_rom_pct,up_s,down_s,sway_dps,verdict';
   const a = document.createElement('a');
