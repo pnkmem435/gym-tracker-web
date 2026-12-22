@@ -196,6 +196,7 @@ let bleDiag = { notifications:0, bytes:0, lines:0, data:0, rejected:0, error:'' 
 function bleDiagnosticText() {
   return `알림 ${bleDiag.notifications}회 · ${bleDiag.bytes}바이트 · 줄 ${bleDiag.lines}개 · 운동값 ${bleDiag.data}개 · 미해석 ${bleDiag.rejected}개` + (bleDiag.error ? ' · 오류: '+bleDiag.error : '');
 }
+function bleStage(stage) { $('bleDiagnostics').textContent=stage+'\n'+bleDiagnosticText(); }
 function bleReceiver() {
   const decoder = new TextDecoder(); let buf = '';
   return e => {
@@ -434,6 +435,7 @@ $('connectBle').onclick = async () => {
   bleDiag = { notifications:0, bytes:0, lines:0, data:0, rejected:0, error:'' };
   $('bleDiagnostics').textContent='연결 중 · 알림 수신 대기';
   try {
+    bleStage('1/6 · 기기 선택 대기');
     dev = rememberedDevice || await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'GymTracker' }, { namePrefix: 'stack-01' }], optionalServices: [NUS] });
     rememberedDevice = dev;
     const watch = () => new Promise(res => {
@@ -442,24 +444,36 @@ $('connectBle').onclick = async () => {
       dev.addEventListener('gattserverdisconnected', onClosed, { once: true });
     });
     let closed = watch();
+    reader = { cancel: async () => dev.gatt.disconnect() };
+    $('disconnect').disabled = false;
+    bleStage('2/6 · GATT 연결 중 (최대 8초)');
     let server = await timeout(dev.gatt.connect(), 8000, 'BLE 연결'), svc = null, lastErr = null;
     for (let i = 0; i < 4 && !svc; i++) {  // 안드로이드는 연결 직후 서비스 목록이 비어 있을 수 있어 다시 찾고, 2번째 실패 뒤엔 재연결한다
+      if (stopping) throw Error('연결 취소');
       await new Promise(r => setTimeout(r, 1000));
+      bleStage('3/6 · 서비스 조회 '+(i+1)+'/4 (최대 5초)');
       try { svc = await timeout(server.getPrimaryService(NUS), 5000, '서비스 조회'); }
       catch (e) {
+        if (stopping) throw e;
         lastErr = e;
         if (i === 1) { dev.gatt.disconnect(); await new Promise(r => setTimeout(r, 800)); server = await timeout(dev.gatt.connect(), 8000, 'BLE 재연결'); closed = watch(); }
       }
     }
     if (!svc) {
       let seen = '없음';
-      try { seen = (await server.getPrimaryServices()).map(x => x.uuid.slice(0, 8)).join(', ') || '없음'; } catch (e) {}
+      bleStage('3/6 · 서비스 진단 조회 (최대 5초)');
+      try { seen = (await timeout(server.getPrimaryServices(), 5000, '서비스 진단 조회')).map(x => x.uuid.slice(0, 8)).join(', ') || '없음'; } catch (e) { seen='조회 실패: '+e.message; }
       throw new Error(lastErr.message + ' [' + (dev.name || '이름 없음') + ' / 본 서비스: ' + seen + ']');
     }
+    if (stopping) throw Error('연결 취소');
+    bleStage('4/6 · 명령 채널 조회 (최대 5초)');
     const rx = await timeout(svc.getCharacteristic(NUS_RX), 5000, '명령 채널 조회');
+    bleStage('4/6 · 알림 채널 조회 (최대 5초)');
     tx = await timeout(svc.getCharacteristic(NUS_TX), 5000, '알림 채널 조회');
     onValue = bleReceiver();
     tx.addEventListener('characteristicvaluechanged', onValue);
+    if (stopping) throw Error('연결 취소');
+    bleStage('5/6 · 알림 구독 중 (최대 5초)');
     await timeout(tx.startNotifications(), 5000, '알림 구독');
     writer = { write: async v => {
       // 기본 ATT MTU 23에서도 동작하도록 UTF-8 바이트를 20개씩 순서대로 보낸다.
@@ -472,6 +486,7 @@ $('connectBle').onclick = async () => {
     await send('o');
     await send('p');
     await send('h');
+    bleStage('6/6 · 구독 완료 · 첫 운동 데이터 대기 (최대 6초)');
     $('disconnect').disabled = false;
     $('msg').textContent = '블루투스 연결됨 · 데이터 확인 중…';
     await waitForData();
@@ -499,6 +514,7 @@ $('connectBle').onclick = async () => {
     try { if (dev && dev.gatt.connected) dev.gatt.disconnect(); } catch (e) {}
     $('connect').disabled = $('connectBle').disabled = false;
     $('msg').textContent = error ? '블루투스 연결 실패 또는 끊김: ' + error.message : '블루투스 연결이 해제되었습니다';
+    bleStage(error ? '연결 중단: '+error.message : '연결 해제');
     if (otaPlan) {
       $('msg').textContent = '블루투스 연결 해제(OTA 설치 중)';
       setTimeout(otaReconnect, otaPlan.tries ? otaDelays.retry : otaDelays.first);  // 처음에는 다운로드할 시간을 준다
