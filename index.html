@@ -722,7 +722,7 @@ function addSample(v) {
   if (training.rawMax) {
     const d = (us - training.lastUs) >>> 0, later = d > 0 && d < 0x80000000;
     const rebooted = training.segBoot !== "" && training.boot !== training.segBoot;
-    if (training.rolled || rebooted || (later && (seq <= training.rawMax || d - (seq - training.rawMax) * 10000 > 15e6))) {
+    if (rebooted || (later && (seq <= training.rawMax || d - (seq - training.rawMax) * 10000 > (training.rolled ? 1e6 : 15e6)))) {
       const last = Math.max(training.base + training.rawMax, training.endSeq);
       jump = rebooted ? (Date.now() - training.lastSample) * 1000 : d;
       training.base = Math.max(last, training.base + training.rawMax + Math.round(jump / 10000) - seq);
@@ -806,7 +806,7 @@ function mqTick() {
   }
   const stalled = now - training.lastSample > 5000;
   if (stalled) training.contigAt = now;
-  else if (training.contig < training.rawMax && now - training.contigAt > 10000) {  // 10초 동안 재전송되지 않은 빈틈은 보드에서 덮어써진 것: 건너뛰어야 남은 구간이 재전송된다
+  else if (training.contig < training.rawMax && now - training.contigAt > (training.endMsg ? 5000 : 10000)) {  // 10초 동안 재전송되지 않은 빈틈은 보드에서 덮어써진 것: 건너뛰어야 남은 구간이 재전송된다
     let next = training.contig + 2;
     while (!training.seen.has(next)) next++;
     training.contig = next - 1; advanceContig();
@@ -821,14 +821,14 @@ function mqTick() {
 }
 async function usbTick() {
   const now = Date.now();
-  if (training.stopAt) { if (now - training.stopAt > 3000) finishTraining('stop_failed'); return; }
+  if (training.stopAt) { if (now - training.stopAt > 3000) finishTraining('stop_failed'); else await send('TRAIN STOP').catch(() => {}); return; }
   if (!writer || stopping) { trainWarn('USB 연결이 끊겼습니다. 다시 연결하면 이어서 받습니다'); return; }
   const stalled = !training.pending && now - training.lastSample > 3000;
   if (stalled) trainWarn('데이터가 ' + Math.round((now - training.lastSample) / 1000) + '초째 없습니다');
   else if (training.pending && now - training.started > 3000) trainWarn('기기가 아직 시작하지 않았습니다(정지 상태·학습 수집 펌웨어 확인)');
   try {
+    if (!training.pending) await send('TRAIN PING');  // PING 먼저: 오래 끊긴 수집을 기기가 버려진 것으로 보지 않게
     if (training.pending || training.rolled || stalled) await send('TRAIN START');
-    if (!training.pending) await send('TRAIN PING');
   } catch (e) { trainWarn('USB 쓰기 실패: ' + e.message); }
 }
 function mqPublish(topic, text) {
@@ -836,7 +836,7 @@ function mqPublish(topic, text) {
   for (const line of text.split('\n')) {
     if (!line) continue;
     if (line.startsWith('TRAIN,DENIED,')) {
-      const why = line.split(',')[2], hint = { no_pin: '기기에 PIN이 저장돼 있지 않습니다(USB/블루투스로 PIN 저장 필요)', bad_pin: 'PIN이 틀립니다', busy: '기기가 정지 상태가 아니거나 다른 수집·보정 중입니다' }[why];
+      const why = line.split(',')[2], hint = { no_pin: '기기에 PIN이 저장돼 있지 않습니다(USB/블루투스로 PIN 저장 필요)', bad_pin: 'PIN이 틀립니다', busy: '기기가 정지 상태가 아니거나 다른 수집·보정 중입니다', no_memory: '기기 메모리가 부족합니다(블루투스를 끊거나 전원을 다시 켜 보세요)', draining: '기기가 지난 수집을 정리 중입니다' }[why];
       if (training.pending && !training.rows.length && (why === 'bad_pin' || why === 'no_pin')) { finishTraining('denied_' + why); $('trainStatus').textContent = '원격 수집 거절: ' + hint; }
       else if (hint && (training.pending || training.rolled)) trainWarn('원격 수집 거절: ' + hint);
       continue;
