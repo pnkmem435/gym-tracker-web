@@ -58,7 +58,7 @@
 <details><summary>블루투스 수신 진단</summary><pre id="bleDiagnostics" style="white-space:pre-wrap">연결 대기</pre></details>
 <fieldset id="trainingSettings" hidden>
   <legend>실제 기구 학습 데이터 · USB 100Hz</legend>
-  <p>기구에 최종 부착한 상태로 USB 연결하세요(USB가 필수는 아닙니다. 아래 Wi-Fi 수집 안내 참고). 하나의 기록에는 하나의 라벨을 선택하고, 5분 이내로 수집하세요. 운동 라벨에는 느린 반복·빠른 반복·중간 정지 후 재개도 포함합니다.</p>
+  <p>기구에 최종 부착한 상태로 USB 연결하세요(USB가 필수는 아닙니다. 아래 Wi-Fi 수집 안내 참고). 하나의 기록에는 하나의 라벨을 선택하고, 수집은 <b>수집 종료</b>를 누를 때까지 이어집니다(무응답·연결 끊김은 ⚠ 경고만 표시하고 다시 시도하며, 못 받은 구간은 CSV에 누락으로 남습니다). 운동 라벨에는 느린 반복·빠른 반복·중간 정지 후 재개도 포함합니다.</p>
   <p><label>수집 방식 <select id="trainVia"><option value="usb">USB</option><option value="mqtt">Wi-Fi (MQTT, USB 불필요)</option></select></label>
   <span id="trainMqOpts" hidden>
     <label>트래커 ID <input id="trainTracker" placeholder="tracker-xxxxxxxxxxxx" maxlength="20" style="width:13em"></label>
@@ -151,7 +151,7 @@ function parseLine(line) {
   if (p[0] === 'S' && p.length === 12) {
     if (p.slice(1).some(v => !/^-?\d+$/.test(v))) return null;
     const v = p.slice(1).map(Number);
-    if (v.some(n => !Number.isSafeInteger(n)) || v[0] < 1 || v[0] > 30000 || v[1] < 0 || v[1] > 0xffffffff ||
+    if (v.some(n => !Number.isSafeInteger(n)) || v[0] < 1 || v[0] > 0xffffffff || v[1] < 0 || v[1] > 0xffffffff ||
         v.slice(2, 8).some(n => n < -32768 || n > 32767) || v[8] < -1 || v[8] > 65535 ||
         v.slice(9).some(n => n < 0 || n > 0xffffffff)) return null;
     return { type: 'train-sample', values: v };
@@ -160,7 +160,7 @@ function parseLine(line) {
       /^[\w.-]{1,40}$/.test(p[3]) && p[4] === '100' && p[5] === '4096' && p[6] === '64' && /^tracker-[0-9a-f]{12}$/.test(p[7]))
     return { type: 'train-begin', boot: p[2], fw: p[3], device: p[7] };
   if (p[0] === 'TRAIN' && p[1] === 'END' && p.length === 5 && /^\d+$/.test(p[2]) && /^\d+$/.test(p[3]) &&
-      Number(p[2]) <= 30000 && Number(p[3]) <= 0xffffffff && ['stopped','interrupted','heartbeat_timeout','limit'].includes(p[4]))
+      Number(p[2]) <= 0xffffffff && Number(p[3]) <= 0xffffffff && ['stopped','interrupted','heartbeat_timeout','limit'].includes(p[4]))
     return { type: 'train-end', total: Number(p[2]), late: Number(p[3]), reason: p[4] };
   if (p[0] === 'EVT' && p.length >= 5) {
     const event = parseLine(p.slice(3).join(','));
@@ -390,7 +390,7 @@ $('connect').onclick = async () => {
     opened = true;
     await port.setSignals({ dataTerminalReady: true });
     writer = port.writable.getWriter();
-    await send('o');
+    if (!training.active && !training.pending) await send('o');
     await send('p');
     await send('h');
     reader = port.readable.getReader();
@@ -409,7 +409,7 @@ $('connect').onclick = async () => {
     if (!stopping) error = e;
   } finally {
     stopping = true;
-    if (training.active || training.pending) finishTraining('usb_disconnected');
+    if (training.active || training.pending) trainWarn('USB 연결이 끊겼습니다. 다시 연결하면 이어서 받습니다');
     $('disconnect').disabled = true;
     if (reader) { reader.releaseLock(); reader = null; }
     await writes.catch(() => {});
@@ -496,7 +496,7 @@ $('connectBle').onclick = async () => {
       }
     } };
     reader = { cancel: async () => dev.gatt.disconnect() };
-    await send('o');
+    if (!training.active && !training.pending) await send('o');
     await send('p');
     await send('h');
     bleStage('6/6 · 구독 완료 · 운동 데이터 수신 대기 (연결 유지)');
@@ -605,11 +605,12 @@ const training = { active: false, pending: false, rows: [], meta: null, timer: n
 const trainFields = ['trainMachine','trainExercise','trainKg','trainLabel','trainSplit','trainVia','trainTracker','trainPin'];
 $('trainVia').onchange = () => { const m = $('trainVia').value === 'mqtt'; $('trainMqOpts').hidden = $('trainMqHelp').hidden = !m; };
 const trainReason = { stopped: '정상 종료', limit: '최대 시간(5분) 도달', interrupted: '수집 중단', heartbeat_timeout: '기기가 5초간 응답 신호를 못 받아 종료', data_timeout: '3초간 기기 응답·데이터 없음(기기가 정지 상태가 아니거나 학습 수집 펌웨어가 아닐 수 있음)', write_failed: 'USB 쓰기 실패', start_timeout: '25초 안에 기기가 시작하지 않음(Wi-Fi·MQTT 연결 확인)', denied_no_pin: 'PIN 미설정', denied_bad_pin: 'PIN 불일치', denied_busy: '기기가 정지 상태 아님', start_failed: '시작 명령 전송 실패', stop_failed: '종료 명령 전송 실패' };
+function trainWarn(text) { training.warn = text + ' (수집 종료를 누를 때까지 계속 시도합니다)'; trainingStatus(true); }
 function trainingStatus(force = false) {
   if (!force && Date.now() - training.uiAt < 500) return;
   training.uiAt = Date.now();
   const hz = training.elapsed ? (training.rows.length - 1) * 1e6 / training.elapsed : 0;
-  $('trainStatus').textContent = `${training.meta?.label || ''} · ${training.rows.length}샘플 · ${hz.toFixed(1)}Hz · 누락 ${training.missing || 0} · 최대 간격 ${((training.maxGap || 0)/1000).toFixed(1)}ms · ${training.active ? '수집 중' : training.pending ? '기기 응답 대기' : trainReason[training.meta?.reason] || training.meta?.reason || '대기'}`;
+  $('trainStatus').textContent = `${training.meta?.label || ''} · ${training.rows.length}샘플 · ${hz.toFixed(1)}Hz · 누락 ${training.missing || 0} · 최대 간격 ${((training.maxGap || 0)/1000).toFixed(1)}ms · ${training.active ? '수집 중' : training.pending ? '기기 응답 대기' : trainReason[training.meta?.reason] || training.meta?.reason || '대기'}${(training.active || training.pending) && training.warn ? ' · ⚠ ' + training.warn : ''}`;
 }
 // ---- Wi-Fi(MQTT over wss) 수집: 트래커가 tracker/<ID>/train/data·ctl로 발행하고, 이 페이지가 train/cmd로 시작·종료·확인(ack)을 보낸다 ----
 const MQ_URL = 'wss://api.pnkslab.com/mqtt';
@@ -713,16 +714,46 @@ $('tuneExport').onclick = () => {
 };
 let mq = null, mqTopic = '', mqPin = '';
 const mqCmd = (op, extra = {}) => { if (mq) mq.publish(mqTopic + '/train/cmd', JSON.stringify({ op, pin: mqPin, ...extra })); };
-function mqSample(v) {
-  if (training.seen.has(v[0])) return;  // 재전송으로 다시 온 샘플
-  training.seen.add(v[0]);
-  if (training.firstUs === null) training.firstUs = v[1];
-  training.rows.push({ values: v, ms: 0, gap: 0 });
-  training.maxSeq = Math.max(training.maxSeq, v[0]);
+// 기기가 수집을 다시 시작하면 seq가 1부터 온다. CSV의 seq는 base를 더해 이어 붙이고, 끊긴 시간은 seq 빈틈·gap_ms로 남긴다.
+function addSample(v) {
+  const [seq, us] = v, prev = training.seen.get(seq);
+  if (prev === us) return false;  // 재전송으로 다시 온 샘플
+  let jump;
+  if (training.rawMax) {
+    const d = (us - training.lastUs) >>> 0, later = d > 0 && d < 0x80000000;
+    const rebooted = training.segBoot !== "" && training.boot !== training.segBoot;
+    if (training.rolled || rebooted || (later && (seq <= training.rawMax || d - (seq - training.rawMax) * 10000 > 15e6))) {
+      const last = Math.max(training.base + training.rawMax, training.endSeq);
+      jump = rebooted ? (Date.now() - training.lastSample) * 1000 : d;
+      training.base = Math.max(last, training.base + training.rawMax + Math.round(jump / 10000) - seq);
+      Object.assign(training, { seen: new Map(), contig: 0, rawMax: 0, rolled: false, endMsg: null });
+    } else if (prev !== undefined) return false;
+  }
+  training.segBoot = training.boot;
+  training.seen.set(seq, us);
+  training.rows.push({ values: [training.base + seq, ...v.slice(1)], ms: 0, gap: 0, jump });
+  if (seq > training.rawMax) { training.rawMax = seq; training.lastUs = us; }
+  if (training.rawMax - training.contig > 1200) training.contig = training.rawMax - 1200;  // 보드 버퍼(1200개)에서 밀려난 구간은 포기하고 누락으로 남긴다
+  advanceContig();
+  training.lastSample = Date.now(); training.exported = false; training.warn = '';
+  return true;
+}
+function advanceContig() {
+  const before = training.contig;
   while (training.seen.has(training.contig + 1)) training.contig++;
-  training.missing = training.maxSeq - training.rows.length;
-  training.elapsed = Math.max(training.elapsed, (v[1] - training.firstUs) >>> 0);
-  training.lastSample = Date.now(); training.exported = false;
+  if (training.contig > before || training.contig >= training.rawMax) training.contigAt = Date.now();
+}
+function stampRow() {  // 수신 중 화면 표시용. 저장 전에는 mqFinalize가 seq 순서로 다시 계산한다
+  const n = training.rows.length, row = training.rows[n - 1];
+  let gap = row.jump ?? (n > 1 ? (row.values[1] - training.rows[n - 2].values[1]) | 0 : 0);
+  if (gap < 0) gap = 0;  // 늦게 도착한 재전송
+  training.elapsed += gap; training.maxGap = Math.max(training.maxGap, gap);
+  row.ms = training.elapsed / 1000; row.gap = gap / 1000;
+  training.missing = training.base + training.rawMax - n;
+}
+function mqSample(v) {
+  if (!addSample(v)) return;
+  stampRow();
   mqCheckEnd(); trainingStatus();
 }
 function mqFinalize() {  // 도착 순서가 아니라 seq 순서로 정리하고 간격·누락을 다시 계산한다
@@ -730,38 +761,84 @@ function mqFinalize() {  // 도착 순서가 아니라 seq 순서로 정리하�
   let prev = null, elapsed = 0, maxGap = 0;
   for (const r of training.rows) {
     let gap = 0;
-    if (prev !== null) { gap = (r.values[1] - prev) >>> 0; elapsed += gap; maxGap = Math.max(maxGap, gap); }
+    if (prev !== null) { gap = r.jump ?? (r.values[1] - prev) >>> 0; elapsed += gap; maxGap = Math.max(maxGap, gap); }
     prev = r.values[1]; r.ms = elapsed / 1000; r.gap = gap / 1000;
   }
   training.elapsed = elapsed; training.maxGap = maxGap;
-  training.missing = Math.max(training.maxSeq - training.rows.length, (training.meta.device_total || 0) - training.rows.length);
+  training.missing = Math.max(training.base + training.rawMax, training.endSeq) - training.rows.length;
+}
+function deviceEnded(msg) {  // 사용자가 종료하지 않았는데 기기 쪽 구간이 끝난 경우: 받은 것은 두고 다시 시작을 요청한다
+  training.endSeq = training.base + msg.total; training.late += msg.late;
+  if (training.meta) training.meta.late_ticks = training.late;
+}
+function closeSegment(msg) {
+  deviceEnded(msg);
+  if (training.stopAt || msg.reason === 'stopped') { training.meta.device_total = training.endSeq; finishTraining(msg.reason); return; }
+  training.endMsg = null; training.rolled = true;
+  trainWarn('기기 수집 구간이 끊겼습니다(' + (trainReason[msg.reason] || msg.reason) + '). 다시 시작을 요청합니다');
 }
 function mqCheckEnd() {  // 종료 신호 뒤에도 남은 샘플을 받은 다음에 마친다
   const e = training.endMsg;
   if (!e || !training.active) return;
-  if (training.contig >= e.total || Date.now() - training.endAt > 15000) {
-    training.meta.device_total = e.total; training.meta.late_ticks = e.late;
-    mqCmd('bye'); finishTraining(e.reason);
-  }
+  if (training.contig >= e.total || Date.now() - training.endAt > 15000) { mqCmd('bye'); closeSegment(e); }
+}
+async function mqOpen() {
+  if (training.connecting) return;
+  training.connecting = true;
+  const client = new MqttWs(MQ_URL, 'web-' + Math.random().toString(36).slice(2, 10), mqPublish, () => { if (mq === client) { mq = null; if (training.active || training.pending) trainWarn('MQTT 연결이 끊겼습니다. 다시 연결합니다'); } });
+  try {
+    await client.connect();
+    if (!training.active && !training.pending) { client.close(); return; }
+    mq = client; training.lastRx = Date.now();
+    mq.subscribe(mqTopic + '/train/data'); mq.subscribe(mqTopic + '/train/ctl');
+    if (training.pending || training.rolled) mqCmd('start');
+  } catch (e) { if (training.active || training.pending) trainWarn('MQTT 연결 실패: ' + e.message); }
+  finally { training.connecting = false; }
 }
 function mqTick() {
   const now = Date.now();
+  if (training.stopAt && now - training.stopAt > 30000) { finishTraining('stop_failed'); return; }
+  if (!mq) { mqOpen(); return; }
   if (training.pending) {
-    if (now - training.started > 25000) { finishTraining('start_timeout'); return; }
     mqCmd('start');
-  } else if (training.active) {
-    mqCmd('ack', { seq: training.contig });
-    if (training.stopAt) { if (now - training.stopAt > 30000) { finishTraining('stop_failed'); return; } mqCmd('stop'); }
-    else if (now - training.lastSample > 20000) { mqCmd('stop'); finishTraining('data_timeout'); return; }
-    mqCheckEnd();
+    if (now - training.started > 25000) trainWarn('기기가 시작하지 않습니다. Wi-Fi·MQTT 연결을 확인하세요');
+    return;
   }
+  const stalled = now - training.lastSample > 5000;
+  if (stalled) training.contigAt = now;
+  else if (training.contig < training.rawMax && now - training.contigAt > 10000) {  // 10초 동안 재전송되지 않은 빈틈은 보드에서 덮어써진 것: 건너뛰어야 남은 구간이 재전송된다
+    let next = training.contig + 2;
+    while (!training.seen.has(next)) next++;
+    training.contig = next - 1; advanceContig();
+  }
+  // 끊긴 동안에는 확인 번호 0(생존 신호)만 보낸다: 새 구간에 옛 번호를 확인하면 기기가 그만큼 버린다
+  mqCmd('ack', { seq: stalled || training.rolled ? 0 : training.contig });
+  if (training.stopAt) mqCmd('stop');
+  else if (training.rolled || stalled) mqCmd('start');  // 기기가 아직 수집 중이면 무시된다
+  if (stalled && !training.rolled) trainWarn('데이터가 ' + Math.round((now - training.lastSample) / 1000) + '초째 없습니다');
+  if (now - training.lastRx > 15000 && now - training.lastSample > 15000) { mq.close(); mq = null; return; }  // 죽은 연결은 새로 맺는다
+  mqCheckEnd();
+}
+async function usbTick() {
+  const now = Date.now();
+  if (training.stopAt) { if (now - training.stopAt > 3000) finishTraining('stop_failed'); return; }
+  if (!writer || stopping) { trainWarn('USB 연결이 끊겼습니다. 다시 연결하면 이어서 받습니다'); return; }
+  const stalled = !training.pending && now - training.lastSample > 3000;
+  if (stalled) trainWarn('데이터가 ' + Math.round((now - training.lastSample) / 1000) + '초째 없습니다');
+  else if (training.pending && now - training.started > 3000) trainWarn('기기가 아직 시작하지 않았습니다(정지 상태·학습 수집 펌웨어 확인)');
+  try {
+    if (training.pending || training.rolled || stalled) await send('TRAIN START');
+    if (!training.pending) await send('TRAIN PING');
+  } catch (e) { trainWarn('USB 쓰기 실패: ' + e.message); }
 }
 function mqPublish(topic, text) {
+  training.lastRx = Date.now();
   for (const line of text.split('\n')) {
     if (!line) continue;
     if (line.startsWith('TRAIN,DENIED,')) {
-      const why = line.split(',')[2], hint = { no_pin: '기기에 PIN이 저장돼 있지 않습니다(USB/블루투스로 PIN 저장 필요)', bad_pin: 'PIN이 틀립니다', busy: '기기가 정지 상태가 아니거나 다른 수집·보정 중입니다' }[why] || why;
-      if (training.pending || training.active) { finishTraining('denied_' + why); $('trainStatus').textContent = '원격 수집 거절: ' + hint; }
+      const why = line.split(',')[2], hint = { no_pin: '기기에 PIN이 저장돼 있지 않습니다(USB/블루투스로 PIN 저장 필요)', bad_pin: 'PIN이 틀립니다', busy: '기기가 정지 상태가 아니거나 다른 수집·보정 중입니다' }[why];
+      if (training.pending && !training.rows.length && (why === 'bad_pin' || why === 'no_pin')) { finishTraining('denied_' + why); $('trainStatus').textContent = '원격 수집 거절: ' + hint; }
+      else if (hint && (training.pending || training.rolled)) trainWarn('원격 수집 거절: ' + hint);
       continue;
     }
     const msg = parseLine(line);
@@ -769,9 +846,11 @@ function mqPublish(topic, text) {
   }
 }
 function finishTraining(reason) {
+  if (!training.active && !training.pending) return;
   training.active = training.pending = false;
   clearInterval(training.timer); training.timer = null;
-  if (training.via === 'mqtt') { mqFinalize(); if (mq) { mq.close(); mq = null; } }
+  mqFinalize();
+  if (mq) { mq.close(); mq = null; }
   if (training.meta) training.meta.reason = reason;
   trainFields.forEach(id => $(id).disabled = false);
   $('trainStart').disabled = false; $('trainStop').disabled = true;
@@ -779,36 +858,29 @@ function finishTraining(reason) {
   trainingStatus(true);
 }
 function trainingMessage(msg) {
+  if (!training.active && !training.pending) return;
   if (msg.type === 'train-begin') {
+    training.boot = msg.boot;
     if (!training.pending) return;
     Object.assign(training.meta, { boot: msg.boot, fw: msg.fw, device: msg.device });
-    training.pending = false; training.active = true; training.lastSample = Date.now();
+    training.pending = false; training.active = true; training.lastSample = Date.now(); training.warn = '';
     trainingStatus(true); return;
   }
   if (msg.type === 'train-end') {
-    if (!training.meta || (!training.active && !training.pending)) return;
+    if (training.pending || training.rolled) { if (training.via === 'mqtt') mqCmd('bye'); return; }  // 지난 구간의 종료 줄
     if (training.via === 'mqtt') {
       if (!training.endMsg) { training.endMsg = msg; training.endAt = Date.now(); }
       mqCheckEnd(); return;
     }
-    training.missing = Math.max(training.missing, msg.total - training.rows.length);
-    training.meta.device_total = msg.total; training.meta.late_ticks = msg.late;
-    finishTraining(msg.reason); return;
+    closeSegment(msg);
+    if (training.rolled) send('TRAIN START').catch(() => {});
+    return;
   }
-  if (training.via === 'mqtt') { if (training.active || training.pending) mqSample(msg.values); return; }
+  if (training.via === 'mqtt') { mqSample(msg.values); return; }
   if (!training.active) return;
-  const v = msg.values;
-  if (v[0] <= training.lastSeq) { ++training.bad; return; }
-  training.missing += v[0] - training.lastSeq - 1; training.lastSeq = v[0];
-  let gap = 0;
-  if (training.prevUs !== null) {
-    gap = (v[1] - training.prevUs) >>> 0;
-    if (!gap) { ++training.bad; return; }
-    training.elapsed += gap; training.maxGap = Math.max(training.maxGap, gap);
-  }
-  training.prevUs = v[1]; training.lastSample = Date.now();
-  training.rows.push({ values: v, ms: training.elapsed / 1000, gap: gap / 1000 });
-  training.exported = false; trainingStatus();
+  if (!addSample(msg.values)) { ++training.bad; return; }
+  stampRow();
+  trainingStatus();
 }
 $('trainSetPin').onclick = async () => {
   const pin = String($('trainPin').value || '');
@@ -839,8 +911,8 @@ $('trainStart').onclick = async () => {
     $('trainStatus').textContent = '트래커 ID(tracker-12자리 16진수)와 PIN(4~16자)을 확인하세요'; return;
   }
   const now = Date.now();
-  Object.assign(training, { via, seen: new Set(), contig: 0, maxSeq: 0, firstUs: null, endMsg: null, endAt: 0, stopAt: 0,
-    pending: true, active: false, rows: [], lastSeq: 0, prevUs: null, elapsed: 0, maxGap: 0, missing: 0, bad: 0,
+  Object.assign(training, { via, seen: new Map(), contig: 0, rawMax: 0, base: 0, lastUs: 0, endSeq: 0, late: 0, rolled: false, contigAt: now, boot: '', segBoot: '', warn: '', connecting: false, lastRx: now, endMsg: null, endAt: 0, stopAt: 0,
+    pending: true, active: false, rows: [], elapsed: 0, maxGap: 0, missing: 0, bad: 0,
     exported: true, started: now, lastSample: now,
     meta: { session: now.toString(36) + '-' + Math.random().toString(36).slice(2,8), recorded_at: new Date(now).toISOString(), machine, exercise, kg, label, split, reason: 'pending' } });
   trainFields.forEach(id => $(id).disabled = true);
@@ -849,27 +921,20 @@ $('trainStart').onclick = async () => {
   if (via === 'mqtt') {
     mqTopic = 'tracker/' + trackerId; mqPin = pin;
     training.timer = setInterval(mqTick, 1000);
-    try {
-      mq = new MqttWs(MQ_URL, 'web-' + Math.random().toString(36).slice(2, 10), mqPublish, () => { if (training.active || training.pending) $('trainStatus').textContent = 'MQTT 연결이 끊겼습니다. 기기가 확인 신호를 못 받으면 자동 종료합니다'; });
-      await mq.connect();
-      mq.subscribe(mqTopic + '/train/data'); mq.subscribe(mqTopic + '/train/ctl');
-      mqCmd('start');
-    } catch (e) { finishTraining('start_failed'); $('trainStatus').textContent = 'MQTT 연결 실패: ' + e.message; }
+    await mqOpen();
     return;
   }
-  training.timer = setInterval(async () => {
-    if (Date.now() - (training.pending ? training.started : training.lastSample) > 3000) {
-      finishTraining('data_timeout'); send('TRAIN STOP').catch(() => {}); return;
-    }
-    try { await send('TRAIN PING'); } catch (e) { finishTraining('write_failed'); }
-  }, 1000);
-  try { await send('TRAIN START'); } catch (e) { finishTraining('start_failed'); }
+  training.timer = setInterval(usbTick, 1000);
+  try { await send('TRAIN START'); } catch (e) { trainWarn('USB 쓰기 실패: ' + e.message); }
 };
 $('trainStop').onclick = async () => {
   if (!training.active && !training.pending) return;
   $('trainStop').disabled = true;
-  if (training.via === 'mqtt') { training.stopAt = Date.now(); mqCmd('stop'); return; }
-  try { await send('TRAIN STOP'); } catch (e) { finishTraining('stop_failed'); }
+  training.stopAt = Date.now();
+  const idle = training.pending || training.rolled;  // 기기에서 진행 중인 구간이 없으면 바로 마친다
+  if (training.via === 'mqtt') mqCmd('stop');
+  else try { await send('TRAIN STOP'); } catch (e) {}
+  if (idle) finishTraining('stopped');
 };
 function trainingCsv() {
   if (training.active || training.pending || !training.rows.length) throw Error('수집 종료 후 저장하세요');
