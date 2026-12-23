@@ -568,7 +568,7 @@ $('checkOta').onclick = async () => {
 $('installOta').onclick = async () => {
   if (!writer || stopping) { $('otaStatus').textContent = '먼저 USB 또는 블루투스를 연결하세요'; return; }
   const viaBle = !port && rememberedDevice;
-  if (!confirm('최신 펌웨어를 설치합니다(같은 버전도 재설치). 측정을 멈추고 트래커를 고정한 뒤 전원을 유지하세요. 기기가 메모리 확보를 위해 BLE를 끊으며, ' +
+  if (!confirm('최신 펌웨어를 설치합니다(같은 버전도 재설치). 움직여도 설치되지만 설치 중(1~2분) 운동 기록은 저장되지 않습니다. 학습 수집·캘리브레이션은 먼저 끝내고 전원을 유지하세요. 기기가 메모리 확보를 위해 BLE를 끊으며, ' +
       (viaBle ? '설치와 재부팅이 끝나면 이 페이지가 자동으로 다시 연결해 버전을 확인합니다(최대 5분). ' : '완료 후 다시 연결해야 합니다. ') + '진행할까요?')) return;
   if (!viaBle) {
     try { await send('OTA INSTALL'); $('otaStatus').textContent = '업데이트 요청 전송 · 기기의 검증 결과를 기다리세요'; }
