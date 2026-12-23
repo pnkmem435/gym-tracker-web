@@ -228,7 +228,7 @@ function waitMsg(re, ms) {
 // OTA 설치 중 BLE가 끊기면(기기가 메모리 확보를 위해 BLE를 끈다) 같은 BluetoothDevice로 다시 연결해 버전을 확인한다.
 let otaPlan = null;
 const otaDelays = { first: 20000, retry: 5000, window: 5 * 60 * 1000 };  // 시험에서 줄여 쓴다
-const OTA_INFO = /^OTA: (\S+) build=(\d+) slot=(\S+)/;
+const OTA_INFO = /^OTA: (\S+) build=(\d+) slot=(\S+)(?: state=(\d+))?/;
 function otaGiveUp(why) {
   otaPlan = null;
   $('otaStatus').textContent = '설치 결과를 확인하지 못했습니다(' + why + '). 기기 전원이 켜져 있는지 확인한 뒤 "블루투스 연결"을 눌러 수동으로 연결하고 "OTA 버전 확인"으로 버전을 확인하세요. 계속 연결되지 않으면 USB로 연결하세요. 설치가 실패했다면 기기는 이전 앱으로 돌아옵니다.';
@@ -250,10 +250,11 @@ async function otaVerify() {
     const w = waitMsg(OTA_INFO, 6000); w.catch(() => {});
     await send('OTA INFO');
     const m = (await w).match(OTA_INFO);
-    const now = { version: m[1], build: m[2], slot: m[3] };
+    const now = { version: m[1], build: m[2], slot: m[3], state: m[4] };
     const changed = plan.prev ? now.slot !== plan.prev.slot : now.version === plan.expect;
     $('otaStatus').textContent = changed
       ? '설치 성공: ' + (plan.prev ? plan.prev.version + ' → ' : '') + now.version + ' (build ' + now.build + ', ' + now.slot + ')'
+        + (now.state === '1' ? ' · 새 펌웨어 확인 중: Wi-Fi가 연결된 상태로 10분간 전원을 유지하세요(확인에 실패하면 이전 버전으로 돌아갑니다)' : '')
       : '설치 실패: 기기가 이전 앱(' + now.version + ', ' + now.slot + ')으로 동작 중입니다. 트래커를 고정하고 Wi-Fi·시각 동기화(NET)를 확인한 뒤 다시 시도하거나 USB로 설치하세요.';
   } catch (e) {
     $('otaStatus').textContent = '다시 연결됐지만 버전을 확인하지 못했습니다(' + e.message + '). "OTA 버전 확인" 버튼으로 직접 확인하세요.';

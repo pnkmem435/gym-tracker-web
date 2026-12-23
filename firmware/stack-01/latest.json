@@ -1,8 +1,8 @@
 {
   "target": "xiao_esp32c3_stack01",
-  "version": "1.9.0-beta.1",
-  "build": 2026122302,
-  "url": "https://pnkmem435.github.io/gym-tracker-web/firmware/stack-01/1.9.0-beta.1-2026122302.bin",
-  "size": 1627632,
-  "sha256": "0513616e3e22a5ce20c055948a54a0f4123da054463630f97e081426f40e15f5"
+  "version": "1.9.0-beta.2",
+  "build": 2026122303,
+  "url": "https://pnkmem435.github.io/gym-tracker-web/firmware/stack-01/1.9.0-beta.2-2026122303.bin",
+  "size": 1630896,
+  "sha256": "2fc4fde6966a120ca5790b67e526467f756ee7f9cbb50f2489316a136f745744"
 }
