@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>stack-01 운동 트래커</title>
+<title>PNK Motion GT01 운동 트래커</title>
 <style>
   :root { color-scheme: light dark; }
   body { font-family: system-ui, sans-serif; max-width: 900px; margin: 0 auto; padding: 16px; }
@@ -27,7 +27,7 @@
   <button data-view="viewMotor" aria-pressed="false">스텝모터 제어</button>
 </nav>
 <div id="viewTracker">
-<h1>stack-01 운동 트래커</h1>
+<h1>PNK Motion GT01 운동 트래커</h1>
 <p>
   <button id="connect">USB 연결</button>
   <button id="connectBle">블루투스 연결</button>
@@ -46,7 +46,7 @@
 </p>
 <p id="msg" role="status">연결 안 됨 (Chrome 또는 Edge에서 여세요)</p>
 <fieldset id="wifiSettings" hidden>
-  <legend>stack-01 Wi-Fi 설정</legend>
+  <legend>PNK Motion GT01 Wi-Fi 설정</legend>
   <label>SSID <input id="wifiSsid" type="text" autocomplete="off" style="width:16em"></label>
   <label>비밀번호 <input id="wifiPassword" type="password" autocomplete="new-password" style="width:16em"></label>
   <button id="applyWifi">Wi-Fi 저장·연결</button>
@@ -436,7 +436,7 @@ $('connectBle').onclick = async () => {
   $('bleDiagnostics').textContent='연결 중 · 알림 수신 대기';
   try {
     bleStage('1/6 · 기기 선택 대기');
-    dev = rememberedDevice || await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'GymTracker' }, { namePrefix: 'stack-01' }], optionalServices: [NUS] });
+    dev = rememberedDevice || await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'PNK-GT01-' }, { namePrefix: 'GymTracker' }, { namePrefix: 'stack-01' }], optionalServices: [NUS] });
     rememberedDevice = dev;
     const watch = () => new Promise(res => {
       if (onClosed) dev.removeEventListener('gattserverdisconnected', onClosed);
