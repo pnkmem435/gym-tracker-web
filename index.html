@@ -39,7 +39,7 @@
   <button id="toggleWifi" aria-expanded="false" aria-controls="wifiSettings">Wi-Fi·MQTT 상태</button>
   <button id="toggleTrain" aria-expanded="false" aria-controls="trainingSettings">학습 데이터 수집</button>
   <input id="kg" type="number" min="1" step="0.5" placeholder="kg" aria-label="무게 kg">
-  <button id="save">무게 측정 (무게마다 5~10회)</button>
+  <button id="save">무게 측정 (핀 꽂고 약 15초)</button>
   <input id="tol" type="number" min="1" max="100" placeholder="±mm" aria-label="허용 오차 mm">
   <button id="setTol">허용 오차 적용</button>
   <button id="csv">운동 기록 CSV</button>
@@ -54,6 +54,7 @@
   <p id="otaStatus" role="status">OTA 지원 펌웨어와 인터넷 Wi-Fi 연결이 필요합니다. 업데이트 중 측정과 BLE 연결은 중단되며, 완료 후 다시 연결하세요.</p>
   <p>USB 또는 블루투스 연결 후 2.4GHz Wi-Fi 정보를 입력하세요. 비밀번호는 브라우저에 저장하지 않습니다. 현재 BLE 설정 전송은 암호화·페어링을 강제하지 않으므로 신뢰할 수 있는 장소에서 사용하세요.</p>
 </fieldset>
+<p id="weighStatus" role="status"></p>
 <ul id="warns" role="alert"></ul>
 <details><summary>블루투스 수신 진단</summary><pre id="bleDiagnostics" style="white-space:pre-wrap">연결 대기</pre></details>
 <fieldset id="trainingSettings" hidden>
@@ -274,9 +275,104 @@ function updateBleDataStatus() {
     : '블루투스 연결 유지 중 · 운동 데이터 수신 대기';
 }
 
-let pending = [];
+let pending = [], weightRows = null, weightTol = 12, weightLoads = 0;
+
+// 무게 등록: 핀을 꽂은 채 한 번에 측정한다. 펌웨어의 w<kg>(2초 중앙값 1회)를 이어서 보내므로 기존 펌웨어에서도 동작한다.
+const weighCfg = { pre: 4000, ready: 3000, reply: 6000, table: 3000, commit: 25000, min: 25 };  // 시험에서 줄여 쓴다. min은 BLE(10Hz 이하) 기준
+let weighing = null;
+const median = v => { const a = [...v].sort((x, y) => x - y), n = a.length; return (a[(n - 1) >> 1] + a[n >> 1]) / 2; };
+// 상태 0의 유효한 ToF만 쓰고, 중앙값에서 MAD 기준으로 벗어난 값은 버린다.
+function weighStats(samples, tol, min = weighCfg.min) {
+  const valid = samples.filter(s => s.state === 0 && s.tof > 0).map(s => s.tof);
+  if (samples.some(s => s.state !== 0)) return { error: '측정 중 움직임이 감지됐습니다' };
+  if (valid.length < min) return { error: '표본이 부족합니다(' + valid.length + '개). ToF 반사판과 연결 상태를 확인하세요' };
+  if (valid.length < samples.length * 0.9) return { error: 'ToF 값이 자주 끊깁니다(' + (samples.length - valid.length) + '/' + samples.length + ')' };
+  const mid = median(valid), limit = Math.max(5, 4.5 * median(valid.map(v => Math.abs(v - mid))));
+  const kept = valid.filter(v => Math.abs(v - mid) <= limit), half = kept.length >> 1;
+  const drift = Math.abs(median(kept.slice(0, half)) - median(kept.slice(half)));
+  const sorted = [...kept].sort((a, b) => a - b), spread = sorted[Math.floor(sorted.length * 0.9)] - sorted[Math.floor(sorted.length * 0.1)];
+  if (kept.length < valid.length * 0.8 || spread > 30) return { error: '값이 흔들립니다. 핀과 기구를 고정한 뒤 다시 측정하세요' };
+  const shaky = spread > tol || drift > tol / 2 ? '값이 흔들립니다(폭 ' + spread + 'mm, 앞뒤 차이 ' + drift + 'mm, 허용 오차 ±' + tol + 'mm)' : '';
+  return { shaky, mid: Math.round(median(kept)), lo: sorted[0], hi: sorted[sorted.length - 1], used: kept.length, dropped: samples.length - kept.length };
+}
+function weighOverlaps(kg, m, rows, tol) {
+  return rows.filter(([other, , mid, lo, hi]) => Math.abs(other - kg) >= 0.005 && ((m.lo <= hi && lo <= m.hi) || Math.abs(m.mid - mid) <= 2 * tol));
+}
+const weighSleep = ms => new Promise(r => setTimeout(r, ms));
+async function loadWeights() {
+  const seen = weightLoads;
+  await send('p');
+  for (const until = Date.now() + weighCfg.table; weightLoads === seen; await weighSleep(20))
+    if (Date.now() > until) throw Error('기기의 무게 목록을 받지 못했습니다');
+}
+// 호출 뒤에 새로 들어온 정지 상태의 유효한 값을 기다린다(확인 창·순간 끊김 직후의 옛 값으로 판단하지 않는다).
+async function weighReady() {
+  const from = weighing.samples.length;
+  for (const until = Date.now() + weighCfg.ready; ; await weighSleep(20)) {
+    if (!writer || stopping) throw Error('연결이 끊겼습니다');
+    const last = weighing.samples.length > from && weighing.samples[weighing.samples.length - 1];
+    if (last && last.state === 0 && last.tof > 0) return;
+    if (Date.now() > until) throw Error('정지 상태의 ToF 값이 들어오지 않습니다');
+  }
+}
+function weighLock(on) {
+  for (const id of ['save', 'wipe', 'setTol', 'checkOta', 'installOta', 'trainStart', 'applyWifi', 'toggleWifi', 'tuneGet', 'tuneApply', 'tuneRestore']) $(id).disabled = on;
+  document.querySelectorAll('[data-cmd]').forEach(b => b.disabled = on);
+}
+async function measureWeight(kg) {
+  const say = text => $('weighStatus').textContent = text;
+  if (!(kg > 0) || weighing) return;
+  if (!writer || stopping) { say('먼저 USB 또는 블루투스를 연결하세요'); return; }
+  if (training.active || training.pending) { say('학습 수집을 먼저 끝내 주세요'); return; }
+  weighing = { samples: [] };
+  weighLock(true);
+  $('warns').replaceChildren();
+  let sent = 0, saved = 0;
+  try {
+    say(kg + 'kg 측정 중 · 핀을 꽂은 채 약 15초 동안 건드리지 마세요 (1/2 확인)');
+    await loadWeights();
+    await weighSleep(weighCfg.pre);
+    await weighReady();
+    const first = weighStats(weighing.samples, weightTol);
+    if (first.error) throw Error(first.error);
+    if (first.shaky && !confirm(first.shaky + '. 그래도 저장할까요?')) { say('저장하지 않았습니다(' + first.shaky + ')'); return; }
+    const old = weightRows.find(r => Math.abs(r[0] - kg) < 0.005);
+    const clash = weighOverlaps(kg, first, weightRows, weightTol);
+    if (clash.length && !confirm(kg + 'kg(' + first.mid + 'mm)은 ' + clash.map(r => r[0] + 'kg(' + r[2] + 'mm)').join(', ') +
+        '과 범위가 겹쳐 저장하면 두 무게 모두 미확인이 될 수 있습니다. 그래도 저장할까요?')) { say('저장하지 않았습니다(이웃 무게와 겹침)'); return; }
+    // 보드는 무게마다 최근 10회를 섞어 대표값을 만든다. 위치가 달라졌으면 10회를 새로 써서 옛 값을 모두 교체한다.
+    const moved = old && Math.abs(old[2] - first.mid) > weightTol;
+    if (moved && !confirm(kg + 'kg의 저장값 ' + old[2] + 'mm와 지금 ' + first.mid + 'mm가 다릅니다. 저장값을 새 측정으로 교체할까요?')) { say('저장하지 않았습니다(기존 값 유지)'); return; }
+    const target = moved ? 10 : 5, deadline = Date.now() + weighCfg.commit * target / 5;
+    while (saved < target) {
+      if (Date.now() > deadline) throw Error('시간 안에 저장을 끝내지 못했습니다');
+      await weighReady();  // 움직이는 중에 w를 보내면 나중에 다른 핀 위치로 저장될 수 있다
+      say(kg + 'kg 측정 중 · 핀을 그대로 두세요 (2/2 저장 ' + saved + '/' + target + ')');
+      const reply = waitMsg(/측정 \d+\/|측정 실패|등록 실패|가득/, weighCfg.reply); reply.catch(() => {});
+      ++sent; await send('w' + kg);
+      const text = await reply;
+      if (/가득/.test(text)) throw Error('무게 표가 가득 찼습니다');
+      if (/측정 \d+\//.test(text)) ++saved;
+    }
+    await loadWeights();
+    const row = weightRows.find(r => Math.abs(r[0] - kg) < 0.005);
+    if (!row || row[1] < (old ? old[1] : 0) + target) throw Error('저장 결과를 목록에서 확인하지 못했습니다');
+    const all = weighStats(weighing.samples, weightTol);
+    const after = weighOverlaps(kg, { mid: row[2], lo: row[3], hi: row[4] }, weightRows, weightTol);
+    say(kg + 'kg 저장 완료 · 보드 대표 ' + row[2] + 'mm (범위 ' + row[3] + '~' + row[4] + ')' +
+      (all.error || all.shaky ? ' · ⚠ ' + (all.error || all.shaky) : ' · 표본 ' + all.used + '개, 제외 ' + all.dropped + '개') +
+      (after.length ? ' · ⚠ ' + after.map(r => r[0] + 'kg').join(', ') + '과 겹침' : '') +
+      ' · 핀을 한 번 뺐다 꽂아 화면의 무게가 맞는지 확인하세요');
+  } catch (e) {
+    say(kg + 'kg 측정 실패: ' + e.message + (sent ? ' · ' + saved + '회는 저장됐을 수 있습니다. 핀을 그대로 두고 목록을 확인하세요' : ' · 저장하지 않았습니다'));
+  } finally {
+    weighing = null;
+    weighLock(false);
+  }
+}
 
 function showWeights({ tol, min }) {
+  weightTol = tol; weightRows = pending.slice(); ++weightLoads;
   $('tolInfo').textContent = '허용 오차 ±' + tol + 'mm';
   $('weights').replaceChildren();
   if (!pending.length) $('weights').insertRow().insertCell().textContent = '등록한 무게가 없습니다';
@@ -290,12 +386,12 @@ function showWeights({ tol, min }) {
       b.textContent = label;
       b.onclick = run;
     };
-    add('추가 측정', () => { $('warns').replaceChildren(); send('w' + kg); });
+    add('추가 측정', () => measureWeight(kg));
     add('kg 수정', () => {
       const next = Number(prompt(kg + 'kg의 새 값(kg)', kg));
-      if (next > 0 && next !== kg) send('n' + kg + ' ' + next);
+      if (!weighing && next > 0 && next !== kg) send('n' + kg + ' ' + next);
     });
-    add('삭제', () => { if (confirm(kg + 'kg 측정값을 삭제할까요?')) send('e' + kg); });
+    add('삭제', () => { if (!weighing && confirm(kg + 'kg 측정값을 삭제할까요?')) send('e' + kg); });
   });
 }
 
@@ -310,12 +406,13 @@ function show(msg) {
   if (msg.type === 'wt') { pending.push(msg.cols); return; }
   if (msg.type === 'wtend') { showWeights(msg); return; }
   if (msg.type === 'msg') {
-    $('msg').textContent = msg.text;
+    // 기존 펌웨어의 "핀을 뺐다 다시 꽂고" 안내는 연속 측정과 어긋나므로 측정 중에는 보이지 않는다.
+    if (!(weighing && /측정 \d+\//.test(msg.text))) $('msg').textContent = msg.text;
     if (msg.text.startsWith('OTA')) $('otaStatus').textContent = msg.text;
     if (msgWaiter && msgWaiter.re.test(msg.text)) msgWaiter.done(msg.text);
     return;
   }
-  if (msg.type === 'warn') { $('warns').appendChild(document.createElement('li')).textContent = msg.text; return; }
+  if (msg.type === 'warn') { if (weighing) return; $('warns').appendChild(document.createElement('li')).textContent = msg.text; return; }
   if (msg.type === 'rep') {
     if (msg.eventId && seenEvents.has(msg.eventId)) return;
     if (msg.eventId) seenEvents.add(msg.eventId);
@@ -326,6 +423,7 @@ function show(msg) {
     msg.cols.forEach((v, i) => tr.insertCell().textContent = i === 1 && v < 0 ? '--' : v);
     return;
   }
+  if (weighing) weighing.samples.push({ state: msg.state, tof: msg.tof, at: Date.now() });
   $('reps').textContent = msg.reps;
   lastDataAt = Date.now();
   if (lastDeviceMs !== null && msg.ms < lastDeviceMs) vels.length = 0;
@@ -598,7 +696,7 @@ $('installOta').onclick = async () => {
     try { rememberedDevice.gatt.disconnect(); } catch (e) {}
   } catch (e) { otaPlan = null; $('otaStatus').textContent = '업데이트 요청 실패: ' + e.message; }
 };
-$('save').onclick = () => { const kg = Number($('kg').value); if (kg > 0) { $('warns').replaceChildren(); send('w' + kg); } };
+$('save').onclick = () => measureWeight(Number($('kg').value));
 $('wipe').onclick = () => { if (confirm('등록한 무게를 모두 삭제할까요?')) send('x'); };
 $('setTol').onclick = () => { const mm = Math.round(Number($('tol').value)); if (mm >= 1 && mm <= 100) send('a' + mm); };
 const training = { active: false, pending: false, rows: [], meta: null, timer: null, exported: true };
